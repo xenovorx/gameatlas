@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14171f">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>GameAtlas</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div id="map" aria-label="Map"></div>
+
+  <header id="top">
+    <div class="row">
+      <span id="status" class="dot off" title="Not connected"></span>
+      <div class="titles">
+        <div id="scene-name">GameAtlas</div>
+        <div id="sub" class="muted">Connecting…</div>
+      </div>
+      <button id="follow" class="chip on" type="button" aria-pressed="true" title="Keep the player in view">Follow</button>
+    </div>
+    <div class="row chips" id="era-chips" hidden></div>
+    <div class="row chips" id="floor-chips" hidden></div>
+  </header>
+
+  <footer id="bottom">
+    <div class="row chips" id="category-pills"></div>
+    <div class="row">
+      <label class="toggle"><input type="checkbox" id="spoiler-free"> Spoiler-free</label>
+      <label class="toggle"><input type="checkbox" id="hide-done"> Hide collected</label>
+      <span id="progress" class="muted"></span>
+    </div>
+  </footer>
+
+  <script src="vendor/leaflet/leaflet.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

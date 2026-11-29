@@ -1,0 +1,11 @@
+{
+  "name": "GameAtlas",
+  "short_name": "GameAtlas",
+  "description": "Live companion map for PC games, ports and recomps",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#14171f",
+  "theme_color": "#14171f",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

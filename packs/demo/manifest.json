@@ -1,0 +1,35 @@
+{
+  "id": "demo",
+  "name": "GameAtlas demo pack",
+  "game_id": "demo",
+  "version": "0.1.0",
+  "north": "-z",
+  "categories": [
+    { "id": "chest", "name": "Chests", "color": "#e0a526" },
+    { "id": "token", "name": "Tokens", "color": "#d94f4f" },
+    { "id": "heart", "name": "Heart pieces", "color": "#e46aa8" },
+    { "id": "place", "name": "Places", "color": "#4f9bd9" }
+  ],
+  "scenes": [
+    {
+      "id": "meadow",
+      "name": "Meadow",
+      "layers": [
+        { "id": "meadow-day", "name": "Day", "image": "layers/meadow-day.svg",
+          "world_bounds": [[-200, -150], [200, 150]], "when": { "era": "child" } },
+        { "id": "meadow-dusk", "name": "Dusk", "image": "layers/meadow-dusk.svg",
+          "world_bounds": [[-200, -150], [200, 150]], "when": { "era": "adult" } }
+      ]
+    },
+    {
+      "id": "tower",
+      "name": "Old Tower",
+      "layers": [
+        { "id": "tower-1f", "floor_id": "1F", "name": "1F", "image": "layers/tower-1f.svg",
+          "world_bounds": [[-40, -40], [40, 40]], "y_range": [0, 10] },
+        { "id": "tower-2f", "floor_id": "2F", "name": "2F", "image": "layers/tower-2f.svg",
+          "world_bounds": [[-40, -40], [40, 40]], "y_range": [10, 20] }
+      ]
+    }
+  ]
+}

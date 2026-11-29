@@ -1,0 +1,20 @@
+//! GameAtlas core: the state hub, collectors, Map Pack loading and waypoint storage.
+
+pub mod collector;
+pub mod geo;
+pub mod hub;
+pub mod pack;
+pub mod waypoints;
+
+pub use collector::{Collector, FileWatcherCollector, MockCollector, spawn_collector};
+pub use hub::Hub;
+pub use pack::{Pack, discover_packs, load_pack};
+pub use waypoints::WaypointStore;
+
+/// Unix time now, in milliseconds.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

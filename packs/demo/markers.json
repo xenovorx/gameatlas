@@ -1,0 +1,12 @@
+[
+  { "id": "m-chest-east", "scene_id": "meadow", "category": "chest", "name": "East chest", "coords": [140, 0, 2], "flag": "demo.chest.east" },
+  { "id": "m-chest-ne", "scene_id": "meadow", "category": "chest", "name": "Hillside chest", "coords": [99, 0, 104], "flag": "demo.chest.hill" },
+  { "id": "m-token-w", "scene_id": "meadow", "category": "token", "name": "Token under the tree", "coords": [-99, 0, 104], "flag": "demo.token.tree" },
+  { "id": "m-heart-se", "scene_id": "meadow", "category": "heart", "name": "Heart piece on the rock", "coords": [99, 0, -103], "flag": "demo.heart.rock", "spoiler": true, "note": "Climb from the south side." },
+  { "id": "m-chest-far", "scene_id": "meadow", "category": "chest", "name": "Far chest", "coords": [0, 0, -130], "flag": "demo.chest.far" },
+  { "id": "m-place-pond", "scene_id": "meadow", "category": "place", "name": "Pond", "coords": [-160, 0, 60] },
+  { "id": "m-place-tower", "scene_id": "meadow", "category": "place", "name": "Tower entrance", "coords": [0, 0, 0] },
+  { "id": "t-chest-1f", "scene_id": "tower", "floor_id": "1F", "category": "chest", "name": "Small key chest", "coords": [28, 2, 0], "flag": "demo.tower.key" },
+  { "id": "t-token-2f", "scene_id": "tower", "floor_id": "2F", "category": "token", "name": "Token on the beam", "coords": [-19.8, 12, 28], "flag": "demo.tower.token" },
+  { "id": "t-heart-2f", "scene_id": "tower", "floor_id": "2F", "category": "heart", "name": "Heart piece behind the bars", "coords": [19.8, 12, -28], "flag": "demo.tower.heart", "spoiler": true }
+]

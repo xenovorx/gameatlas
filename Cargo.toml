@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/gameatlas-protocol", "crates/gameatlas-core", "crates/gameatlas-server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+repository = "https://github.com/xenovorx/gameatlas"
+publish = false
+license = "GPL-3.0-or-later"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

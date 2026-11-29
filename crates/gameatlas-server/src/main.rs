@@ -1,0 +1,161 @@
+//! `gameatlas`: serve a live companion map to any browser on the LAN.
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use gameatlas_core::{
+    FileWatcherCollector, Hub, MockCollector, WaypointStore, discover_packs, load_pack, spawn_collector,
+};
+use gameatlas_server::{AppState, router};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser, Debug)]
+#[command(name = "gameatlas", version, about = "Local-first live companion map for PC games, ports and recomps")]
+struct Args {
+    /// Port to listen on (8791 while wwhd-phone-map still uses 8790).
+    #[arg(long, default_value_t = 8791)]
+    port: u16,
+    /// Address to bind; 0.0.0.0 lets phones on the LAN connect, 127.0.0.1 keeps it on this PC.
+    #[arg(long, default_value = "0.0.0.0")]
+    bind: IpAddr,
+    /// Folder holding Map Packs (default: ./packs if present, else the user data folder).
+    #[arg(long)]
+    packs_dir: Option<PathBuf>,
+    /// Load a single pack folder instead of searching a packs folder.
+    #[arg(long, conflicts_with = "packs_dir")]
+    pack_path: Option<PathBuf>,
+    /// Pack id to show (default: `demo` with --mock, else the first pack found).
+    #[arg(long)]
+    pack: Option<String>,
+    /// Walk a fake player around the active pack.
+    #[arg(long)]
+    mock: bool,
+    /// Follow a telemetry JSON file that a mod or script rewrites.
+    #[arg(long, conflicts_with = "mock")]
+    telemetry_file: Option<PathBuf>,
+    /// Where waypoints are saved (default: the user data folder's `state`).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Don't print the QR code.
+    #[arg(long)]
+    no_qr: bool,
+}
+
+fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d).join("gameatlas");
+    }
+    if cfg!(windows)
+        && let Some(d) = std::env::var_os("APPDATA")
+    {
+        return PathBuf::from(d).join("gameatlas");
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        let home = PathBuf::from(h);
+        return if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/gameatlas")
+        } else {
+            home.join(".local/share/gameatlas")
+        };
+    }
+    PathBuf::from(".gameatlas")
+}
+
+/// The address other devices on the LAN reach this PC at (no packet is sent).
+fn lan_ip() -> Option<IpAddr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+fn print_qr(url: &str) {
+    use qrcode::{QrCode, render::unicode::Dense1x2};
+    match QrCode::new(url.as_bytes()) {
+        Ok(code) => {
+            let art = code
+                .render::<Dense1x2>()
+                .dark_color(Dense1x2::Light)
+                .light_color(Dense1x2::Dark)
+                .quiet_zone(true)
+                .build();
+            println!("{art}");
+        }
+        Err(e) => tracing::warn!("QR code: {e}"),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let args = Args::parse();
+
+    let packs = if let Some(p) = &args.pack_path {
+        vec![load_pack(p).with_context(|| format!("loading pack {}", p.display()))?]
+    } else {
+        let dir = args.packs_dir.clone().unwrap_or_else(|| {
+            let local = PathBuf::from("packs");
+            if local.is_dir() { local } else { data_dir().join("packs") }
+        });
+        if dir.is_dir() {
+            discover_packs(&dir)?
+        } else {
+            tracing::warn!("no packs folder at {}", dir.display());
+            Vec::new()
+        }
+    };
+    let want = args.pack.clone().or_else(|| args.mock.then(|| "demo".to_string()));
+    let active = match &want {
+        Some(id) => match packs.iter().position(|p| p.id() == id) {
+            Some(i) => Some(i),
+            None if args.pack.is_some() => bail!("pack `{id}` not found"),
+            None => (!packs.is_empty()).then_some(0),
+        },
+        None => (!packs.is_empty()).then_some(0),
+    };
+    for (i, p) in packs.iter().enumerate() {
+        let mark = if Some(i) == active { "*" } else { " " };
+        tracing::info!("{mark} pack {} ({}) in {}", p.id(), p.bundle.manifest.name, p.dir.display());
+    }
+
+    let store = WaypointStore::new(args.state_dir.clone().unwrap_or_else(|| data_dir().join("state")));
+    let initial = match active.map(|i| &packs[i]) {
+        Some(p) => store.load(&p.bundle.manifest.game_id, None).unwrap_or_default(),
+        None => Default::default(),
+    };
+    let hub = Hub::new(initial);
+
+    if args.mock {
+        let Some(i) = active else { bail!("--mock needs a pack (none found)") };
+        spawn_collector(MockCollector::new(packs[i].bundle.clone()), hub.clone());
+    } else if let Some(path) = &args.telemetry_file {
+        spawn_collector(FileWatcherCollector::new(path), hub.clone());
+    } else {
+        tracing::info!("no collector: pass --mock or --telemetry-file <path>");
+    }
+
+    let state = AppState { hub, packs: Arc::new(packs), active, store: Some(store) };
+    let addr = SocketAddr::new(args.bind, args.port);
+    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
+
+    let host = if args.bind.is_unspecified() { lan_ip().unwrap_or(IpAddr::from([127, 0, 0, 1])) } else { args.bind };
+    let url = match host {
+        IpAddr::V6(v6) => format!("http://[{v6}]:{}/", args.port),
+        IpAddr::V4(v4) => format!("http://{v4}:{}/", args.port),
+    };
+    println!("\nGameAtlas {} on {url}  (this PC: http://localhost:{}/)", env!("CARGO_PKG_VERSION"), args.port);
+    if !args.no_qr {
+        print_qr(&url);
+    }
+    println!("Scan with your phone (same Wi-Fi). Ctrl+C stops.\n");
+
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
