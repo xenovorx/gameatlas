@@ -88,10 +88,38 @@ local function check_dump_flag()
     DumpUSMAP()
 end
 
+-- Loading screens. UE4SS runs an ExecuteInGameThread callback on whichever thread next calls into
+-- the engine; during a loading screen that can be the loading-screen thread, and reading the pawn
+-- there while the level is swapped crashed the game (2026-11-30, SlateLoadingThread). So nothing
+-- is sampled from the start of a map load until a few seconds after it.
+local SETTLE_TICKS = 25 -- 5 s
+local loading = false
+local settle = 0
+
+local hooked, hook_err = pcall(function()
+    RegisterLoadMapPreHook(function() loading = true end)
+    RegisterLoadMapPostHook(function()
+        settle = SETTLE_TICKS
+        loading = false
+    end)
+end)
+if not hooked then warn_once("no map load hooks: " .. tostring(hook_err)) end
+
+local function on_game_thread()
+    return not IsInGameThread or IsInGameThread()
+end
+
 LoopAsync(INTERVAL_MS, function()
+    if loading then return false end
+    if settle > 0 then
+        settle = settle - 1
+        return false
+    end
     local ok, err = pcall(check_dump_flag)
     if not ok then warn_once("usmap dump failed: " .. tostring(err)) end
     ExecuteInGameThread(function()
+        -- Checked again here: a load may have started since the callback was queued.
+        if loading or not on_game_thread() then return end
         local ok, frame = pcall(sample)
         if not ok then warn_once("sample failed: " .. tostring(frame)) return end
         if not frame then return end
