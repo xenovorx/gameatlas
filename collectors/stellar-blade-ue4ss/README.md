@@ -1,0 +1,35 @@
+# Stellar Blade live position (UE4SS Lua mod), DRAFT
+
+`GameAtlasTelemetry` is a [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) Lua mod that writes a GameAtlas
+`TelemetryFrame` about 5 times a second: the current world (`scene_id`), Eve's position and facing.
+GameAtlas follows it with:
+
+```sh
+gameatlas --telemetry-file ~/.local/share/gameatlas/telemetry/stellar-blade.json
+```
+
+
+## Install (Steam on Linux, Proton)
+
+1. Stellar Blade needs the game-specific UE4SS build: [Chrisr0/RE-UE4SS](https://github.com/Chrisr0/RE-UE4SS)
+   (MIT, Build 6 = `3.1.0-6`). Put `dwmapi.dll` and the `ue4ss/` folder in `SB/Binaries/Win64/`.
+2. Copy `GameAtlasTelemetry/` to `SB/Binaries/Win64/ue4ss/Mods/` and add `GameAtlasTelemetry : 1`
+   to `ue4ss/Mods/mods.txt`.
+3. Proton: current Proton-CachyOS and GE-Proton have a protonfix (`gamefixes-steam/3489700.py`) that
+   sets `dwmapi=n,b` when `SB/Binaries/Win64/ue4ss/` exists. With other Protons add
+   `WINEDLLOVERRIDES="dwmapi=n,b" %command%` to the launch options.
+4. Optional: `GAMEATLAS_TELEMETRY='Z:\path\to\file.json'` in the launch options picks the output file.
+   The default is `~/.local/share/gameatlas/telemetry/stellar-blade.json` (the folder must exist), found
+   through `HOME` or Wine's `WINEHOMEDIR`. Proton does not pass `HOME`; if neither is set the mod writes
+   `gameatlas-telemetry.json` next to `SB-Win64-Shipping.exe`. `ue4ss/UE4SS.log` says which path it uses.
+5. Game version 2026-11 (Steam build `26123051`): UE4SS Build 6 crashes the game at start
+   ("Crashed calling FText constructor"). Rename `ue4ss/UE4SS_Signatures/FText_Constructor.lua` to
+   `dFText_Constructor.lua` (the fork's own advice after a game update).
+
+**Status:** tested in the game 2026-11-29 under Proton-CachyOS: live position and facing written 5×/s.
+
+## Coordinates
+
+Unreal is Z-up and in centimetres. GameAtlas maps use `coords[0]`/`coords[2]` as the map plane and
+`coords[1]` as height, so the frame carries `[X, Z, Y]` in metres. The raw values are in
+`context.ue_cm` and `context.ue_yaw`. Which way map-up points depends on the pack's pictures (not made yet).
