@@ -6,6 +6,7 @@
 //! ```
 
 use anyhow::{Context, Result};
+use gameatlas_pack_stellar_blade::{build, levels};
 use gameatlas_pack_stellar_blade::datatable::{TABLES, read_datatable, read_string_table};
 use gameatlas_pack_stellar_blade::iostore::Store;
 use gameatlas_pack_stellar_blade::props::PropReader;
@@ -202,5 +203,115 @@ fn map_textures_decode() -> Result<()> {
     println!("{formats:?}, {compared} compared, {} failed", failed.len());
     failed.iter().for_each(|f| println!("  {f}"));
     assert!(failed.is_empty() && compared > 0);
+    Ok(())
+}
+
+struct Research {
+    /// Alias → its positions in `spawnpoints.json` and `envactors.json`.
+    positions: HashMap<String, Vec<[f64; 3]>>,
+    /// Spawn points that have a name (the builder drops the others).
+    named_spawns: usize,
+    placed_actors: std::collections::BTreeSet<String>,
+}
+
+fn research_outputs(research: &std::path::Path) -> Result<Research> {
+    let read = |f: &str| -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(research.join(f))?)?) };
+    let (spawns, actors) = (read("spawnpoints.json")?, read("envactors.json")?);
+    let spawns = spawns["spawn_points"].as_array().context("spawn_points")?;
+    let actors = actors.as_array().context("envactors")?;
+    let mut out: HashMap<String, Vec<[f64; 3]>> = HashMap::new();
+    for (list, key) in [(spawns, "name"), (actors, "alias")] {
+        for p in list {
+            let (Some(alias), Some(l)) = (p[key].as_str(), p["location"].as_array()) else { continue };
+            out.entry(alias.to_string()).or_default().push(std::array::from_fn(|i| l[i].as_f64().unwrap_or(f64::NAN)));
+        }
+    }
+    let placed = actors.iter().filter(|a| !a["location"].is_null()).filter_map(|a| a["alias"].as_str().map(str::to_owned)).collect();
+    let named_spawns = spawns.iter().filter(|p| p["name"].is_string()).count();
+    Ok(Research { positions: out, named_spawns, placed_actors: placed })
+}
+
+#[test]
+#[ignore = "needs the player's own game files"]
+fn pack_matches_the_research_outputs() -> Result<()> {
+    let (mut store, usmap, research) = open()?;
+    let Research { positions: theirs, named_spawns: spawn_count, placed_actors: their_actors } = research_outputs(&research)?;
+
+    let mut keys = std::collections::HashSet::new();
+    for table in ["ZoneEnvSpawnTable", "ItemSpawnTable", "EventItemTable"] {
+        let rows: Value = serde_json::from_slice(&std::fs::read(research.join(format!("tables/{table}.json")))?)?;
+        keys.extend(rows.as_object().context("table")?.keys().cloned());
+    }
+    let levels = levels::scan(&mut store, &usmap, &keys)?;
+    let ours: std::collections::BTreeSet<String> = levels.actors.iter().map(|a| a.alias.clone()).collect();
+    let missing: Vec<&String> = their_actors.difference(&ours).collect();
+    println!(
+        "{} spawn points (research {spawn_count}), {} actor aliases (research {}), {} missing, {} extra, {} skipped",
+        levels.spawn_points.len(), ours.len(), their_actors.len(), missing.len(), ours.difference(&their_actors).count(), levels.failed.len()
+    );
+    missing.iter().take(5).for_each(|m| println!("  missing {m}"));
+    assert_eq!(levels.spawn_points.len(), spawn_count);
+    assert_eq!(levels.volumes.len(), 4);
+    assert!(missing.is_empty());
+
+    let out = std::env::temp_dir().join(format!("gameatlas-sb-test-{}", std::process::id()));
+    let paks = env("GAMEATLAS_SB_PAKS")?;
+    let summary = build::build(&build::Options { paks, usmap: research.join("Mappings.usmap"), out: out.clone(), lang: "en".into() })?;
+    let pack = gameatlas_core::pack::load_pack(&out)?;
+    println!("{:?}\nunplaced {:?}\nwarnings {:?}", summary.by_category, summary.unplaced, summary.warnings);
+    let (mut checked, mut off, mut ids) = (0, Vec::new(), std::collections::HashSet::new());
+    for m in &pack.bundle.markers {
+        assert!(ids.insert(&m.id), "two markers called {}", m.id);
+        assert!(pack.bundle.manifest.scenes.iter().any(|s| s.id == m.scene_id), "{}: no scene {}", m.id, m.scene_id);
+        // The note is the alias the position came from. Research: Unreal cm; pack: [Y, Z, X] m.
+        let alias = m.note.as_deref().context("marker without alias")?;
+        let positions = theirs.get(alias).with_context(|| format!("{alias} is not in the research outputs"))?;
+        checked += 1;
+        let best = positions
+            .iter()
+            .map(|p| [p[1], p[2], p[0]].iter().zip(m.coords).map(|(a, b)| (a / 100.0 - b).abs()).fold(0.0, f64::max))
+            .fold(f64::INFINITY, f64::min);
+        if best > 0.02 {
+            off.push((m.id.clone(), best));
+        }
+    }
+    println!("{checked} marker positions checked, {} differ by more than 2 cm", off.len());
+    off.iter().take(10).for_each(|(id, d)| println!("  {id}: {d:.2} m"));
+    std::fs::remove_dir_all(&out)?;
+
+    // The layer rectangles and axes: markers should sit on the walkable area (alpha) of the map art.
+    for (layer_id, texture_name) in [("wastelanda", "Map_WasteLand"), ("wastelandb", "Map_GreatDesert"), ("xion_ground", "Map_XION")] {
+        let (scene, layer) = pack
+            .bundle
+            .manifest
+            .scenes
+            .iter()
+            .find_map(|s| s.layers.iter().find(|l| l.id == layer_id).map(|l| (s, l)))
+            .with_context(|| format!("no layer {layer_id}"))?;
+        let path = format!("SB/Content/Art/UI/Texture/Map/{texture_name}.uasset");
+        let image = texture::parse(&Package::parse(store.read(&path)?)?, &usmap)?.decode(&mut store, &path)?;
+        let [[x0, z0], [x1, z1]] = layer.world_bounds;
+        let on = |mirror: bool| {
+            let markers = pack.bundle.markers.iter().filter(|m| m.scene_id == scene.id && m.floor_id == layer.floor_id);
+            let (mut inside, mut total) = (0, 0);
+            for m in markers {
+                let (mut u, v) = ((m.coords[0] - x0) / (x1 - x0), (z1 - m.coords[2]) / (z1 - z0));
+                if mirror {
+                    u = 1.0 - u;
+                }
+                total += 1;
+                if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                    let at = ((v * image.height as f64) as usize * image.width as usize + (u * image.width as f64) as usize) * 4 + 3;
+                    inside += usize::from(image.data[at] >= 128);
+                }
+            }
+            (inside as f64 / total.max(1) as f64, total)
+        };
+        let ((share, total), (mirrored, _)) = (on(false), on(true));
+        println!("{layer_id}: {:.0}% of {total} markers on the map area (mirrored: {:.0}%)", share * 100.0, mirrored * 100.0);
+        assert!(share > 0.7 && share > mirrored, "{layer_id}");
+    }
+    // The research added Euler angles for attached components; matrices are composed here.
+    assert!(off.len() * 100 <= checked, "more than 1% of the positions differ");
     Ok(())
 }

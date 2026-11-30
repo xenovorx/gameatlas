@@ -519,6 +519,9 @@ name = "gameatlas-pack-stellar-blade"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
+ "gameatlas-core",
+ "gameatlas-protocol",
  "oozextract",
  "png",
  "serde_json",

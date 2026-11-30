@@ -38,7 +38,19 @@ Skulltulas are ticked by hand for now (saved on the server per save slot, so eve
 
 Live position comes from a small UE4SS Lua mod, see `collectors/stellar-blade-ue4ss/`. Run the server next to the game
 with `gameatlas --stellar-blade --telemetry-file <the mod's file> --save-dir <SaveGames/<Steam ID>>`; pins and ticks
-follow the newest save slot (`--slot N` to pick one). The map pack builder is not written yet.
+follow the newest save slot (`--slot N` to pick one).
+
+Build the map pack from your own copy of the game (the files are only read). The type map `Mappings.usmap` is dumped
+from the running game by the UE4SS mod; dump it again after a game update:
+
+```sh
+gameatlas-pack-stellar-blade build --paks <StellarBlade>/SB/Content/Paks \
+  --usmap <StellarBlade>/SB/Binaries/Win64/ue4ss/Mappings.usmap --out ~/.local/share/gameatlas/packs/stellar-blade
+```
+
+It writes markers for camps, cans, supply and passcode boxes, records, corpses, cores, items and vending machines,
+with names in `--lang` (default `en`). The map pictures are blank grids for now. The pack holds game data: don't
+share it.
 
 ## Pins and waypoint
 
@@ -59,6 +71,7 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 | `crates/gameatlas-server` | `axum` HTTP + WebSocket server and the `gameatlas` binary; embeds `web/` |
 | `web/` | Plain HTML/CSS/JS + Leaflet 1.9.4 (`CRS.Simple`), no build step |
 | `crates/gameatlas-pack-oot-longshot` | Builds the Longshot pack from the player's romfs (zstd + dictionaries, SARC, BYML, Switch 2 BNTX/ASTC) |
+| `crates/gameatlas-pack-stellar-blade` | Builds the Stellar Blade pack (IoStore + Oodle, zen packages, `.usmap` properties, `.pak`/`.locres` texts) |
 | `packs/demo` | A small pack drawn for this repo (no game assets) |
 
 ## API
