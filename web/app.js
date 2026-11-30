@@ -6,12 +6,13 @@ const $ = (id) => document.getElementById(id);
 const store = {
   get: (k, d) => { try { const v = localStorage.getItem("ga." + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
   set: (k, v) => { try { localStorage.setItem("ga." + k, JSON.stringify(v)); } catch { /* private mode */ } },
+  del: (k) => { try { localStorage.removeItem("ga." + k); } catch { /* private mode */ } },
 };
 
 const ui = {
   pack: null,            // {manifest, markers}
   frame: null,           // latest TelemetryFrame
-  waypoints: null,       // WaypointState
+  waypoints: null,       // WaypointState of the game's current save slot (pins, waypoint, hand ticks), from the server
   sceneId: null,         // scene shown
   layerId: null,         // layer shown
   browse: null,          // scene picked in the zones list (null = follow the player's scene)
@@ -23,8 +24,7 @@ const ui = {
   hideDone: store.get("hideDone", false),
   hiddenCats: new Set(store.get("hiddenCats", [])),
   sheetOpen: store.get("sheetOpen", true),
-  manual: new Set(),     // marker ids the player ticked by hand (per game and save slot)
-  manualKey: null,
+  dropMode: false,       // the next tap on the map drops a pin
   lastFrameAt: 0,
 };
 
@@ -33,7 +33,30 @@ const map = L.map("map", {
   crs: L.CRS.Simple, minZoom: -6, maxZoom: 6, zoomSnap: 0.25, zoomDelta: 0.5,
   attributionControl: false, zoomControl: false,
 });
+// Pin button above the zoom buttons: tap it, then the map (long-press works too).
+const PinControl = L.Control.extend({
+  onAdd() {
+    const box = L.DomUtil.create("div", "leaflet-bar");
+    const a = L.DomUtil.create("a", "pin-ctl", box);
+    a.id = "pin-btn";
+    a.href = "#";
+    a.role = "button";
+    a.title = "Drop a pin: tap here, then on the map (or long-press the map)";
+    a.textContent = "📍";
+    L.DomEvent.disableClickPropagation(box);
+    L.DomEvent.on(a, "click", (e) => { L.DomEvent.preventDefault(e); setDropMode(!ui.dropMode); });
+    return box;
+  },
+});
+new PinControl({ position: "bottomright" }).addTo(map);
 L.control.zoom({ position: "bottomright" }).addTo(map);
+/** Popups pan clear of the header and the bottom list. */
+function popupPadding() {
+  L.Popup.mergeOptions({
+    autoPanPaddingTopLeft: L.point(10, $("top").offsetHeight + 10),
+    autoPanPaddingBottomRight: L.point(10, (ui.sheetOpen ? $("sheet").offsetHeight : 0) + 10),
+  });
+}
 let imageLayer = null;
 const markerLayer = L.layerGroup().addTo(map);
 const pinLayer = L.layerGroup().addTo(map);
@@ -84,7 +107,13 @@ function gameDone(m) {
   const flags = (ui.frame && ui.frame.progress && ui.frame.progress.flags_set) || [];
   return !!m.flag && flags.includes(m.flag);
 }
-function isDone(m) { return gameDone(m) || ui.manual.has(m.id); }
+/** Marker ids ticked by hand, saved on the server per game and save slot (so every phone sees them). */
+let foundCache = { w: undefined, set: new Set() };
+function handFound() {
+  if (foundCache.w !== ui.waypoints) foundCache = { w: ui.waypoints, set: new Set((ui.waypoints && ui.waypoints.found) || []) };
+  return foundCache.set;
+}
+function isDone(m) { return gameDone(m) || handFound().has(m.id); }
 
 /** What the pack calls the player ("Link"). */
 function playerName() { return (ui.pack && ui.pack.manifest.player_name) || "Player"; }
@@ -116,24 +145,12 @@ function iconEl(m, done, size) {
   return el;
 }
 
-/** Hand ticks belong to one game and save slot. */
-function syncManual() {
-  const game = ui.pack ? ui.pack.manifest.game_id : "none";
-  const slot = (ui.frame && ui.frame.session && ui.frame.session.profile_slot) || "default";
-  const key = `manual.${game}.${slot}`;
-  if (key !== ui.manualKey) {
-    ui.manualKey = key;
-    ui.manual = new Set(store.get(key, []));
-    markerKey = "";
-    listKey = "";
-  }
-}
-function toggleManual(id) {
-  if (ui.manual.has(id)) ui.manual.delete(id); else ui.manual.add(id);
-  store.set(ui.manualKey, [...ui.manual]);
-  markerKey = "";
-  listKey = "";
-  render();
+function toggleFound(id) {
+  const on = handFound().has(id);
+  changeWaypoints((w) => {
+    w.found = (w.found || []).filter((x) => x !== id);
+    if (!on) w.found.push(id);
+  }, on ? "unmark found" : "mark found");
 }
 
 /** The layer to draw for a scene, given the frame (era, floor, height) and the user's picks. */
@@ -167,7 +184,6 @@ function sceneMarkers(sc, ctx) {
 // ---------------------------------------------------------------- rendering
 function render(force) {
   if (!ui.pack) return;
-  syncManual();
   const frame = ui.frame;
   const loc = frame && frame.location;
   const live = loc && scene(loc.scene_id) ? loc.scene_id : null;
@@ -203,6 +219,7 @@ function render(force) {
   renderMarkers(sc, layer);
   renderPins(sc, layer);
   renderPlayer(sc, layer);
+  renderWaypoint(sc, layer);
   renderHeader(sc, layer);
   renderList(sc, layer);
 }
@@ -288,7 +305,7 @@ function popupFor(m) {
   title.textContent = m.name;
   const sub = document.createElement("div");
   sub.className = "cat";
-  sub.textContent = cat.name + (gameDone(m) ? " · found (from the game)" : ui.manual.has(m.id) ? " · marked found" : "");
+  sub.textContent = cat.name + (gameDone(m) ? " · found (from the game)" : handFound().has(m.id) ? " · marked found" : "");
   popup.append(title, sub);
   if (m.note && !ui.spoilerFree) {
     const note = document.createElement("div");
@@ -299,10 +316,13 @@ function popupFor(m) {
     const b = document.createElement("button");
     b.type = "button";
     b.className = "popup-btn";
-    b.textContent = ui.manual.has(m.id) ? "Not found yet" : "Mark found";
-    b.addEventListener("click", () => { map.closePopup(); toggleManual(m.id); });
+    b.textContent = handFound().has(m.id) ? "Not found yet" : "Mark found";
+    b.addEventListener("click", () => { map.closePopup(); toggleFound(m.id); });
     popup.append(b);
   }
+  const wp = ui.waypoints && ui.waypoints.active_waypoint;
+  if (wp && wp.marker_id === m.id) popup.append(popupButton("Clear waypoint", () => setWaypoint(null)));
+  else popup.append(popupButton("Go here", () => setWaypoint(markerWaypoint(m))));
   return popup;
 }
 
@@ -343,7 +363,11 @@ function renderList(sc, layer) {
   b.textContent = items.length ? `${items.length - found} left` : "Nothing to collect";
   prog.append(b, document.createTextNode(items.length ? ` · ${found} of ${items.length} found in ${sc.name}` : ` in ${sc.name}`));
 
-  const key = [sc.id, layer.id, ui.selected, ui.hideDone, ui.spoilerFree, all.map((m) => m.id + (isDone(m) ? "+" : "")).join(",")].join("|");
+  const w = ui.waypoints;
+  const pins = ((w && w.user_pins) || []).filter((p) => p.scene_id === sc.id);
+  const wpId = w && w.active_waypoint ? w.active_waypoint.id : "";
+  const key = [sc.id, layer.id, ui.selected, ui.hideDone, ui.spoilerFree, all.map((m) => m.id + (isDone(m) ? "+" : "")).join(","),
+    JSON.stringify(pins), wpId].join("|");
   if (key === listKey) return;
   listKey = key;
   const box = $("item-list");
@@ -369,6 +393,13 @@ function renderList(sc, layer) {
     group("Other", items.filter((m) => !floors.includes(floorKey(m.floor_id))));
   } else {
     group("On this map", items);
+  }
+  if (pins.length) {
+    const t = document.createElement("div");
+    t.className = "group-title";
+    t.textContent = "Your pins";
+    box.append(t);
+    for (const p of pins) box.append(pinRow(p, p.id === wpId));
   }
   group("Exits and places", all.filter(isPlace));
   if (!box.children.length) {
@@ -412,15 +443,63 @@ function itemRow(m) {
   } else if (isCollectible(m)) {
     // Tick it here without opening the map popup.
     const tick = document.createElement("span");
-    tick.className = "tick" + (ui.manual.has(m.id) ? " on" : "");
+    tick.className = "tick" + (handFound().has(m.id) ? " on" : "");
     tick.setAttribute("role", "button");
-    tick.title = ui.manual.has(m.id) ? "Not found yet" : "Mark found";
+    tick.title = handFound().has(m.id) ? "Not found yet" : "Mark found";
     tick.textContent = "✓";
-    tick.addEventListener("click", (e) => { e.stopPropagation(); toggleManual(m.id); });
+    tick.addEventListener("click", (e) => { e.stopPropagation(); toggleFound(m.id); });
     row.append(tick);
   }
   row.addEventListener("click", () => showMarker(m));
   return row;
+}
+
+function pinRow(p, isWaypoint) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "item";
+  const ic = document.createElement("div");
+  ic.className = "ic";
+  ic.style.width = ic.style.height = "32px";
+  const g = document.createElement("span");
+  g.className = "pin";
+  g.textContent = pinGlyph[p.kind] || "★";
+  ic.append(g);
+  const what = document.createElement("span");
+  what.className = "what";
+  what.textContent = p.label || "Pin";
+  const s = document.createElement("small");
+  const sc = scene(p.scene_id);
+  const l = sc && p.floor_id != null && sc.layers.find((x) => x.floor_id === p.floor_id);
+  s.textContent = [l ? (l.name || l.floor_id) : "", whereOnMap(p)].filter(Boolean).join(" · ");
+  what.append(s);
+  row.append(ic, what);
+  if (isWaypoint) {
+    const st = document.createElement("span");
+    st.className = "state wp";
+    st.textContent = "◎ waypoint";
+    row.append(st);
+  }
+  row.addEventListener("click", () => {
+    ui.selected = null;
+    ui.follow = false;
+    $("follow").classList.remove("on");
+    $("follow").setAttribute("aria-pressed", "false");
+    if (p.floor_id != null) ui.floorPick = p.floor_id;
+    render();
+    centreAboveSheet(p.coords);
+    const lm = pinMarkers.get(p.id);
+    if (lm) lm.openPopup();
+  });
+  return row;
+}
+
+function centreAboveSheet(coords) {
+  // Centre the point in the part of the map the bottom list leaves visible.
+  const zoom = Math.max(map.getZoom(), 1);
+  const below = ui.sheetOpen ? $("sheet").offsetHeight : 0;
+  const pt = map.project(toLatLng(coords[0], coords[2]), zoom).add([0, below / 2]);
+  map.setView(map.unproject(pt, zoom), zoom, { animate: true });
 }
 
 /** Jump to a marker: its floor, centred, popup open. */
@@ -431,11 +510,7 @@ function showMarker(m) {
   $("follow").setAttribute("aria-pressed", "false");
   if (m.floor_id != null) ui.floorPick = m.floor_id;
   render();
-  // Centre the marker in the part of the map the bottom list leaves visible.
-  const zoom = Math.max(map.getZoom(), 1);
-  const below = ui.sheetOpen ? $("sheet").offsetHeight : 0;
-  const pt = map.project(toLatLng(m.coords[0], m.coords[2]), zoom).add([0, below / 2]);
-  map.setView(map.unproject(pt, zoom), zoom, { animate: true });
+  centreAboveSheet(m.coords);
   const lm = leafletMarkers.get(m.id);
   if (lm) lm.openPopup();
 }
@@ -515,28 +590,274 @@ function renderZones() {
   $("zones-sub").textContent = `${totalLeft} left of ${total} · found = from the game, or marked by you`;
 }
 
-// ---------------------------------------------------------------- pins (waypoints)
-const pinGlyph = { star: "★", chest: "▣", skull: "☠", heart: "♥" };
+// ---------------------------------------------------------------- pins, waypoint and hand ticks (saved on the server)
+const PIN_KINDS = [["star", "★"], ["flag", "⚑"], ["chest", "▣"], ["skull", "☠"], ["heart", "♥"], ["question", "?"]];
+const pinGlyph = Object.fromEntries(PIN_KINDS);
+const sameSlot = (a, b) => a && b && a.game_id === b.game_id && (a.profile_slot || null) === (b.profile_slot || null);
+
+/** A waypoints message or reply from the server. Older revisions of the shown slot are ignored. */
+function acceptWaypoints(w) {
+  if (!w) return;
+  const prev = ui.waypoints;
+  if (sameSlot(prev, w) && (w.rev || 0) < (prev.rev || 0)) return;
+  ui.waypoints = w;
+  if (!sameSlot(prev, w)) migrateLocalTicks(w);
+  render();
+}
+
+/** Phase 2 kept hand ticks in this browser only: move them to the server once, then forget them here. */
+function migrateLocalTicks(w) {
+  const key = `manual.${w.game_id}.${w.profile_slot || "default"}`;
+  const old = store.get(key, []);
+  if (!Array.isArray(old) || !old.length) return;
+  changeWaypoints((x) => { x.found = [...new Set([...(x.found || []), ...old.map(String)])]; }, "ticks from this browser")
+    .then((ok) => { if (ok) store.del(key); });
+}
+
+let saving = Promise.resolve(true);
+/** Apply `change` to the current waypoints and save it. Shown at once; if another device saved first, the server
+ *  answers 409 with its state and the change is redone on that. Calls run one after another. */
+function changeWaypoints(change, what) {
+  saving = saving.then(() => sendChange(change, what), () => sendChange(change, what));
+  return saving;
+}
+async function sendChange(change, what) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const base = ui.waypoints;
+    if (!base) { toast(`Not connected: couldn't ${what}`); return false; }
+    const next = structuredClone(base);
+    change(next);
+    ui.waypoints = next;
+    render();
+    let res = null;
+    try {
+      res = await fetch("api/waypoints", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) });
+    } catch { /* offline */ }
+    // Drop the optimistic copy (unless a newer broadcast already replaced it), then take the server's answer.
+    if (res && (res.ok || res.status === 409)) {
+      const answer = await res.json();
+      if (ui.waypoints === next) ui.waypoints = base;
+      acceptWaypoints(answer);
+      if (res.ok) return true;
+      continue;
+    }
+    if (ui.waypoints === next) ui.waypoints = base;
+    render();
+    toast(`Couldn't ${what}: ${res ? (await res.text()) || res.status : "no connection"}`);
+    return false;
+  }
+  toast(`Couldn't ${what}: too many changes at once, try again`);
+  return false;
+}
+
+let toastTimer = 0;
+function toast(text) {
+  const t = $("toast");
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 4000);
+}
+
+function newId() { return "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+function shownLayer() { const sc = scene(ui.sceneId); return sc && sc.layers.find((l) => l.id === ui.layerId); }
+/** Map point to world [x, y, z]. The height is the player's when they are on this floor, else the floor's middle. */
+function worldAt(latlng, sc, layer) {
+  const x = latlng.lng, z = latlng.lat * northSign();
+  const loc = ui.frame && ui.frame.location;
+  const own = loc && loc.scene_id === sc.id ? pickLayer(sc, ui.frame, true) : null;
+  let y = 0;
+  if (own && own.id === layer.id) y = loc.coords[1];
+  else if (layer.y_range && layer.y_range.every((v) => Math.abs(v) < 1e4)) y = (layer.y_range[0] + layer.y_range[1]) / 2;
+  return [Math.round(x * 100) / 100, Math.round(y * 100) / 100, Math.round(z * 100) / 100];
+}
+function markerWaypoint(m) {
+  return { id: "wp-" + m.id, scene_id: m.scene_id, floor_id: m.floor_id ?? null, coords: m.coords, kind: "marker", label: m.name, marker_id: m.id };
+}
+function setWaypoint(p) {
+  map.closePopup();
+  changeWaypoints((w) => { w.active_waypoint = p; }, p ? "set the waypoint" : "clear the waypoint");
+}
+function popupButton(label, onClick, extraClass) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "popup-btn" + (extraClass ? " " + extraClass : "");
+  b.textContent = label;
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+/** Popup to make or edit a pin: kind, label, then save / go here / delete. */
+function pinEditor(pin, isNew) {
+  const box = document.createElement("div");
+  box.className = "pin-editor";
+  const title = document.createElement("strong");
+  title.textContent = isNew ? "New pin" : pin.label || "Your pin";
+  const kinds = document.createElement("div");
+  kinds.className = "kinds";
+  let kind = pin.kind || "star";
+  for (const [k, g] of PIN_KINDS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "kind" + (k === kind ? " on" : "");
+    b.textContent = g;
+    b.title = k;
+    b.addEventListener("click", () => { kind = k; for (const x of kinds.children) x.classList.toggle("on", x === b); });
+    kinds.append(b);
+  }
+  const label = document.createElement("input");
+  label.type = "text";
+  label.maxLength = 80;
+  label.placeholder = "Label (optional)";
+  label.value = pin.label || "";
+  const done = () => ({ ...pin, kind, label: label.value.trim() || null });
+  const row = document.createElement("div");
+  row.className = "popup-row";
+  row.append(popupButton(isNew ? "Save pin" : "Save", () => {
+    map.closePopup();
+    const p = done();
+    changeWaypoints((w) => {
+      const i = w.user_pins.findIndex((x) => x.id === p.id);
+      if (i >= 0) w.user_pins[i] = p; else w.user_pins.push(p);
+      if (w.active_waypoint && w.active_waypoint.id === p.id) w.active_waypoint = p;
+    }, "save the pin");
+  }));
+  row.append(popupButton("Go here", () => {
+    const p = done();
+    if (isNew) setWaypoint(p);
+    else {
+      map.closePopup();
+      changeWaypoints((w) => {
+        const i = w.user_pins.findIndex((x) => x.id === p.id);
+        if (i >= 0) w.user_pins[i] = p;
+        w.active_waypoint = p;
+      }, "set the waypoint");
+    }
+  }));
+  if (!isNew) {
+    row.append(popupButton("Delete", () => {
+      map.closePopup();
+      changeWaypoints((w) => {
+        w.user_pins = w.user_pins.filter((x) => x.id !== pin.id);
+        if (w.active_waypoint && w.active_waypoint.id === pin.id) w.active_waypoint = null;
+      }, "delete the pin");
+    }, "danger"));
+  }
+  label.addEventListener("keydown", (e) => { if (e.key === "Enter") row.firstChild.click(); });
+  box.append(title, kinds, label, row);
+  return box;
+}
+
+function openDropPopup(latlng) {
+  setDropMode(false);
+  const sc = scene(ui.sceneId), layer = shownLayer();
+  if (!sc || !layer) return;
+  const pin = { id: newId(), scene_id: sc.id, floor_id: layer.floor_id ?? null, coords: worldAt(latlng, sc, layer), kind: "star", label: null };
+  L.popup({ minWidth: 220 }).setLatLng(latlng).setContent(pinEditor(pin, true)).openOn(map);
+}
+function setDropMode(on) {
+  ui.dropMode = on;
+  $("pin-btn").classList.toggle("on", on);
+  $("map").classList.toggle("dropping", on);
+  if (on) toast("Tap the map where the pin goes (or long-press anywhere)");
+}
+// Long-press on a phone (right-click on a computer) drops a pin; so does a tap after the Pin button.
+map.on("contextmenu", (e) => openDropPopup(e.latlng));
+map.on("click", (e) => { if (ui.dropMode) openDropPopup(e.latlng); });
+
 let pinKey = "";
+const pinMarkers = new Map(); // pin id -> L.Marker
 function renderPins(sc, layer) {
   const w = ui.waypoints;
-  const pins = w ? (w.user_pins || []).concat(w.active_waypoint ? [w.active_waypoint] : []) : [];
+  const pins = (w && w.user_pins) || [];
+  const wp = w && w.active_waypoint;
   // Rebuild only when the pins or the layer change, so open pin popups survive new frames.
-  const key = layer.id + "|" + JSON.stringify(pins);
+  const key = layer.id + "|" + JSON.stringify(pins) + "|" + JSON.stringify(wp);
   if (key === pinKey) return;
   pinKey = key;
   pinLayer.clearLayers();
+  pinMarkers.clear();
+  const onLayer = (p) => p.scene_id === sc.id && (p.floor_id == null || p.floor_id === layer.floor_id);
+  if (wp && onLayer(wp)) {
+    // A ring around the target (pin, marker or point); the pin or marker itself stays clickable on top.
+    const ring = L.divIcon({ className: "", html: '<div class="wp-ring"></div>', iconSize: [46, 46], iconAnchor: [23, 23] });
+    const t = L.marker(toLatLng(wp.coords[0], wp.coords[2]), { icon: ring, title: "Waypoint", zIndexOffset: -100 });
+    const pop = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = "Waypoint" + (wp.label ? ": " + wp.label : "");
+    pop.append(title, popupButton("Clear waypoint", () => setWaypoint(null)));
+    t.bindPopup(pop).addTo(pinLayer);
+  }
   for (const p of pins) {
-    if (p.scene_id !== sc.id || (p.floor_id != null && p.floor_id !== layer.floor_id)) continue;
+    if (!onLayer(p)) continue;
     const el = document.createElement("div");
     el.className = "pin";
-    el.style.color = p === w.active_waypoint ? "#5cc8ff" : "#ffd34d";
     el.textContent = pinGlyph[p.kind] || "★";
-    const icon = L.divIcon({ className: "", html: el.outerHTML, iconSize: [22, 22], iconAnchor: [11, 11] });
-    const m = L.marker(toLatLng(p.coords[0], p.coords[2]), { icon, title: p.label || p.kind || "pin" });
-    if (p.label) { const t = document.createElement("div"); t.textContent = p.label; m.bindPopup(t); }
-    m.addTo(pinLayer);
+    const icon = L.divIcon({ className: "", html: el.outerHTML, iconSize: [26, 26], iconAnchor: [13, 13] });
+    const lm = L.marker(toLatLng(p.coords[0], p.coords[2]), { icon, title: p.label || p.kind || "pin", zIndexOffset: 600 })
+      .bindPopup(() => pinEditor(p, false), { minWidth: 220 })
+      .addTo(pinLayer);
+    pinMarkers.set(p.id, lm);
   }
+}
+
+/** Distance and direction from the player to the waypoint, for the header chip and the dashed line. */
+function waypointInfo() {
+  const wp = ui.waypoints && ui.waypoints.active_waypoint;
+  if (!wp) return null;
+  const loc = ui.frame && ui.frame.location;
+  if (!loc || loc.scene_id !== wp.scene_id) {
+    const s = scene(wp.scene_id);
+    return { wp, text: "◎ in " + (s ? s.name : wp.scene_id), sameScene: false };
+  }
+  const dx = wp.coords[0] - loc.coords[0], dz = wp.coords[2] - loc.coords[2];
+  const dist = Math.hypot(dx, dz);
+  const bearing = (Math.atan2(dx, northSign() * dz) * 180) / Math.PI; // clockwise from map-up
+  const sc = scene(loc.scene_id);
+  const own = sc ? pickLayer(sc, ui.frame, true) : null;
+  let floor = "";
+  if (wp.floor_id != null && own && floorKey(own.floor_id) !== wp.floor_id) {
+    const l = sc.layers.find((x) => x.floor_id === wp.floor_id);
+    floor = " · " + ((l && l.name) || wp.floor_id);
+  }
+  const text = dist < 3 ? "◎ here" + floor : `◎ ${dist < 100 ? dist.toFixed(0) : Math.round(dist / 10) * 10} m${floor}`;
+  return { wp, text, bearing: dist < 3 ? null : bearing, sameScene: true, otherFloor: !!floor };
+}
+const wpLine = L.polyline([], { color: "#5cc8ff", weight: 3, dashArray: "6 8", interactive: false });
+function renderWaypoint(sc, layer) {
+  const info = waypointInfo();
+  const chipEl = $("wp-chip");
+  $("wp-row").hidden = !info;
+  if (info) {
+    chipEl.replaceChildren();
+    if (info.bearing != null) {
+      const a = document.createElement("span");
+      a.className = "wp-arrow";
+      a.textContent = "↑";
+      a.style.transform = `rotate(${Math.round(info.bearing)}deg)`;
+      chipEl.append(a);
+    }
+    chipEl.append(document.createTextNode(info.text));
+    chipEl.title = "Waypoint" + (info.wp.label ? ": " + info.wp.label : "") + " (tap to show it)";
+  }
+  const loc = ui.frame && ui.frame.location;
+  const draw = info && info.sameScene && loc && loc.scene_id === sc.id && map.hasLayer(player);
+  if (!draw) { if (map.hasLayer(wpLine)) map.removeLayer(wpLine); return; }
+  wpLine.setLatLngs([toLatLng(loc.coords[0], loc.coords[2]), toLatLng(info.wp.coords[0], info.wp.coords[2])]);
+  wpLine.setStyle({ opacity: info.otherFloor ? 0.45 : 0.9 });
+  if (!map.hasLayer(wpLine)) wpLine.addTo(map);
+}
+/** Show the waypoint: its scene and floor, centred. */
+function showWaypoint() {
+  const wp = ui.waypoints && ui.waypoints.active_waypoint;
+  if (!wp || !scene(wp.scene_id)) return;
+  ui.follow = false;
+  $("follow").classList.remove("on");
+  $("follow").setAttribute("aria-pressed", "false");
+  if (wp.scene_id !== playerScene()) ui.browse = wp.scene_id;
+  ui.floorPick = wp.floor_id ?? null;
+  render(true);
+  centreAboveSheet(wp.coords);
 }
 
 let lastPan = 0;
@@ -573,6 +894,8 @@ function setFollow(on) {
 }
 $("follow").addEventListener("click", () => setFollow(!ui.follow));
 $("back-to-link").addEventListener("click", () => setFollow(true));
+$("wp-chip").addEventListener("click", showWaypoint);
+$("wp-clear").addEventListener("click", () => setWaypoint(null));
 $("scene-btn").addEventListener("click", openZones);
 $("zones-btn").addEventListener("click", openZones);
 $("zones-close").addEventListener("click", () => closeZones());
@@ -617,7 +940,11 @@ function setSheet(open) {
   head.addEventListener("pointercancel", () => { y0 = null; });
   setSheet(ui.sheetOpen);
   // Keep the zoom buttons above the sheet.
-  new ResizeObserver(() => document.documentElement.style.setProperty("--sheet-h", $("sheet").offsetHeight + "px")).observe($("sheet"));
+  new ResizeObserver(() => {
+    document.documentElement.style.setProperty("--sheet-h", $("sheet").offsetHeight + "px");
+    popupPadding();
+  }).observe($("sheet"));
+  new ResizeObserver(popupPadding).observe($("top"));
 })();
 
 // ---------------------------------------------------------------- live connection
@@ -635,7 +962,7 @@ function connect() {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === "frame") { ui.frame = msg.frame; ui.lastFrameAt = Date.now(); render(); }
-    else if (msg.type === "waypoints") { ui.waypoints = msg.waypoints; render(); }
+    else if (msg.type === "waypoints") acceptWaypoints(msg.waypoints);
   };
   ws.onclose = () => {
     setStatus("off", "Not connected, retrying");
@@ -661,8 +988,8 @@ async function start() {
     renderCategoryPills();
     const st = await (await fetch("api/state")).json();
     ui.frame = st.frame;
-    ui.waypoints = st.waypoints;
     render(true);
+    acceptWaypoints(st.waypoints);
     if (location.hash === "#zones") openZones();
   } catch (e) {
     $("scene-name").textContent = "GameAtlas";

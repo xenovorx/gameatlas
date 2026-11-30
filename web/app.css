@@ -110,7 +110,26 @@ button.titles { background: none; border: 0; color: inherit; font: inherit; text
 .chip { display: inline-flex; align-items: center; }
 .zone .counts { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; color: var(--muted); font-size: 12px; margin-top: 3px; }
 .zone .count { display: inline-flex; align-items: center; gap: 3px; }
-.pin { font-size: 22px; line-height: 22px; text-align: center; text-shadow: 0 0 3px #000; }
+.item .pin { width: 32px; height: 32px; line-height: 32px; }
+.pin { font-size: 24px; line-height: 26px; width: 26px; height: 26px; text-align: center; color: #ffd34d; text-shadow: 0 0 3px #000, 0 0 2px #000; }
+/* waypoint: a ring around the target, a header chip with distance and direction */
+.wp-ring { width: 46px; height: 46px; border-radius: 50%; border: 3px solid #5cc8ff; box-shadow: 0 0 0 2px #0d0f14, 0 0 10px #5cc8ff; animation: wp-pulse 1.6s ease-in-out infinite; }
+@keyframes wp-pulse { 50% { transform: scale(.86); } }
+@media (prefers-reduced-motion: reduce) { .wp-ring { animation: none; } }
+.chip.wp, .state.wp { color: #5cc8ff; }
+.wp-arrow { display: inline-block; margin-right: 4px; font-weight: 900; }
+#map.dropping { cursor: crosshair; }
+.leaflet-bar a.pin-ctl { font-size: 18px; line-height: 30px; background: var(--chip); border-color: #333; }
+.leaflet-bar a.pin-ctl.on { background: var(--accent); }
+.pin-editor { display: grid; gap: 8px; }
+.pin-editor .kinds { display: flex; gap: 6px; flex-wrap: wrap; }
+.pin-editor .kind { width: 36px; height: 36px; font-size: 20px; border-radius: 8px; border: 2px solid #3a4152; background: #151922; color: #ffd34d; }
+.pin-editor .kind.on { border-color: var(--accent); background: #243049; }
+.pin-editor input { font: inherit; padding: 8px; border-radius: 8px; border: 1px solid #3a4152; background: #151922; color: var(--text); }
+.popup-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.popup-btn.danger { background: #5a2330; }
+#toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--sheet-h, 0px) + 16px); z-index: 3000;
+  background: #20242f; color: var(--text); padding: 10px 14px; border-radius: 10px; box-shadow: 0 4px 14px rgba(0,0,0,.5); max-width: 90vw; }
 
 .leaflet-popup-content-wrapper, .leaflet-popup-tip { background: #20242f; color: var(--text); }
 .leaflet-popup-content { margin: 10px 12px; }

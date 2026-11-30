@@ -102,9 +102,13 @@ pub struct Pin {
     pub kind: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
+    /// For a waypoint set on a pack marker: that marker's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_id: Option<String>,
 }
 
-/// `waypoints.json`: written by the UI, readable by mods that want to draw a HUD marker.
+/// `waypoints.json`: one per game and save slot. Written by the UI (through the server), readable by mods that
+/// want to draw a HUD marker for `active_waypoint`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaypointState {
     #[serde(default = "protocol_version")]
@@ -113,15 +117,31 @@ pub struct WaypointState {
     pub game_id: String,
     #[serde(default)]
     pub profile_slot: Option<String>,
+    /// Bumped by the server on every save. A write names the revision it was based on, so two devices editing at
+    /// once can't silently undo each other (the stale one gets the current state back and tries again).
+    #[serde(default)]
+    pub rev: u64,
+    /// Where the player wants to go next (a dropped point or a pack marker).
     #[serde(default)]
     pub active_waypoint: Option<Pin>,
     #[serde(default)]
     pub user_pins: Vec<Pin>,
+    /// Pack marker ids the player marked found by hand (for flags the game doesn't report).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found: Vec<String>,
 }
 
 impl Default for WaypointState {
     fn default() -> Self {
-        Self { v: PROTOCOL_VERSION, game_id: String::new(), profile_slot: None, active_waypoint: None, user_pins: Vec::new() }
+        Self {
+            v: PROTOCOL_VERSION,
+            game_id: String::new(),
+            profile_slot: None,
+            rev: 0,
+            active_waypoint: None,
+            user_pins: Vec::new(),
+            found: Vec::new(),
+        }
     }
 }
 

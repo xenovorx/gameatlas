@@ -6,10 +6,9 @@ use gameatlas_core::{
     FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, WaypointStore, discover_packs, load_pack,
     longshot, spawn_collector,
 };
-use gameatlas_server::{AppState, router};
+use gameatlas_server::{AppState, router, spawn_slot_follower};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 #[derive(Parser, Debug)]
 #[command(name = "gameatlas", version, about = "Local-first live companion map for PC games, ports and recomps")]
@@ -159,7 +158,8 @@ async fn main() -> Result<()> {
         tracing::info!("no collector: pass --mock, --longshot or --telemetry-file <path>");
     }
 
-    let state = AppState { hub, packs: Arc::new(packs), active, store: Some(store) };
+    let state = AppState::new(hub, packs, active, Some(store));
+    spawn_slot_follower(state.clone());
     let addr = SocketAddr::new(args.bind, args.port);
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
 

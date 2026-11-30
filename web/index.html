@@ -25,6 +25,10 @@
       <button id="back-to-link" class="chip" type="button" hidden>◀ Player</button>
       <button id="follow" class="chip on" type="button" aria-pressed="true" title="Keep the player in view">Follow</button>
     </div>
+    <div class="row chips" id="wp-row" hidden>
+      <button id="wp-chip" class="chip wp" type="button"></button>
+      <button id="wp-clear" class="chip" type="button" title="Clear the waypoint">✕</button>
+    </div>
     <div class="row chips" id="era-chips" hidden></div>
     <div class="row chips" id="floor-chips" hidden></div>
   </header>
@@ -54,6 +58,8 @@
     </div>
     <div id="zones-list"></div>
   </section>
+
+  <div id="toast" role="status" hidden></div>
 
   <script src="vendor/leaflet/leaflet.js"></script>
   <script src="app.js"></script>

@@ -8,7 +8,10 @@
 //! | `GET /api/state` | latest frame + waypoints |
 //! | `GET /api/packs/{id}/assets/{*path}` | a pack's image layers and other files |
 //! | `GET /ws` | WebSocket: `hello`, then `frame` / `waypoints` messages as they change |
-//! | `POST /api/waypoints` | replace the waypoints (saved per game and slot) |
+//! | `POST /api/waypoints` | replace one slot's waypoints, pins and hand ticks (`rev` must match; `?force=true` skips that) |
+//!
+//! The waypoints shown (and broadcast) follow the save slot of the latest frame: when the game reports another
+//! slot, [`spawn_slot_follower`] loads that slot's `waypoints.json`.
 
 use axum::{
     Json, Router,
@@ -19,10 +22,11 @@ use axum::{
     routing::{get, post},
 };
 use gameatlas_core::{Hub, Pack, WaypointStore};
-use gameatlas_protocol::{PROTOCOL_VERSION, ServerMessage, WaypointState};
+use gameatlas_protocol::{PROTOCOL_VERSION, Pin, ServerMessage, WaypointState};
 use rust_embed::RustEmbed;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 #[derive(RustEmbed)]
 #[folder = "../../web/"]
@@ -30,6 +34,10 @@ struct WebAssets;
 
 /// Most pins a waypoint file may hold.
 pub const MAX_PINS: usize = 1000;
+/// Most hand-ticked markers a waypoint file may hold.
+pub const MAX_FOUND: usize = 20_000;
+/// Longest id or label accepted (characters).
+const MAX_TEXT: usize = 200;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -38,12 +46,62 @@ pub struct AppState {
     /// Index into `packs` of the pack the UI shows.
     pub active: Option<usize>,
     pub store: Option<WaypointStore>,
+    /// Serialises waypoint writes and slot switches (read-modify-write of `rev`).
+    pub write_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
+    pub fn new(hub: Hub, packs: Vec<Pack>, active: Option<usize>, store: Option<WaypointStore>) -> Self {
+        Self { hub, packs: Arc::new(packs), active, store, write_lock: Arc::new(Mutex::new(())) }
+    }
+
     fn active_pack(&self) -> Option<&Pack> {
         self.active.and_then(|i| self.packs.get(i))
     }
+
+    /// The saved state of one game and slot: the hub's copy when it is the one shown, else the file.
+    fn current(&self, game_id: &str, slot: Option<&str>) -> WaypointState {
+        let shown = self.hub.waypoints();
+        if shown.game_id == game_id && shown.profile_slot.as_deref() == slot {
+            return shown;
+        }
+        match &self.store {
+            Some(store) => store.load(game_id, slot).unwrap_or_else(|e| {
+                tracing::warn!("{e:#}");
+                fresh(game_id, slot)
+            }),
+            None => fresh(game_id, slot),
+        }
+    }
+}
+
+fn fresh(game_id: &str, slot: Option<&str>) -> WaypointState {
+    WaypointState { game_id: game_id.into(), profile_slot: slot.map(str::to_string), ..Default::default() }
+}
+
+/// Watch the frames and, when the game's save slot changes, show (and broadcast) that slot's waypoints.
+pub fn spawn_slot_follower(st: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut frames = st.hub.subscribe_frames();
+        loop {
+            let want = frames.borrow_and_update().as_ref().map(|f| (f.game_id.clone(), f.session.profile_slot.clone()));
+            let differs = |w: &WaypointState, game: &str, slot: &Option<String>| w.game_id != game || &w.profile_slot != slot;
+            if let Some((game, slot)) = want
+                && !game.is_empty()
+                && differs(&st.hub.waypoints(), &game, &slot)
+            {
+                let _guard = st.write_lock.lock().await;
+                if differs(&st.hub.waypoints(), &game, &slot) {
+                    tracing::info!("waypoints: now {game} slot {}", slot.as_deref().unwrap_or("default"));
+                    let next = st.current(&game, slot.as_deref());
+                    st.hub.set_waypoints(next);
+                }
+            }
+            if frames.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 pub fn router(state: AppState) -> Router {
@@ -116,23 +174,70 @@ async fn pack_asset(State(st): State<AppState>, Path((id, path)): Path<(String, 
     }
 }
 
-async fn post_waypoints(State(st): State<AppState>, Json(mut w): Json<WaypointState>) -> Response {
+#[derive(Deserialize)]
+struct PostOpts {
+    #[serde(default)]
+    force: bool,
+}
+
+fn check_pin(p: &Pin) -> Result<(), String> {
+    let long = |s: &Option<String>| s.as_ref().is_some_and(|s| s.chars().count() > MAX_TEXT);
+    if p.id.is_empty() || p.id.chars().count() > MAX_TEXT || p.scene_id.chars().count() > MAX_TEXT {
+        return Err("pin id or scene missing or too long".into());
+    }
+    if long(&p.label) || long(&p.kind) || long(&p.floor_id) || long(&p.marker_id) {
+        return Err(format!("pin text longer than {MAX_TEXT} characters"));
+    }
+    if !p.coords.iter().all(|c| c.is_finite()) {
+        return Err("pin coordinates must be numbers".into());
+    }
+    Ok(())
+}
+
+async fn post_waypoints(
+    State(st): State<AppState>,
+    axum::extract::Query(opts): axum::extract::Query<PostOpts>,
+    Json(mut w): Json<WaypointState>,
+) -> Response {
     if w.user_pins.len() > MAX_PINS {
         return (StatusCode::PAYLOAD_TOO_LARGE, format!("at most {MAX_PINS} pins")).into_response();
     }
+    if w.found.len() > MAX_FOUND {
+        return (StatusCode::PAYLOAD_TOO_LARGE, format!("at most {MAX_FOUND} found markers")).into_response();
+    }
+    if let Some(e) = w.user_pins.iter().chain(w.active_waypoint.iter()).find_map(|p| check_pin(p).err()) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, e).into_response();
+    }
+    if w.found.iter().any(|id| id.is_empty() || id.chars().count() > MAX_TEXT) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, "found marker id missing or too long").into_response();
+    }
+    w.found.sort();
+    w.found.dedup();
     w.v = PROTOCOL_VERSION;
     if w.game_id.is_empty()
         && let Some(p) = st.active_pack()
     {
         w.game_id = p.bundle.manifest.game_id.clone();
     }
+
+    let _guard = st.write_lock.lock().await;
+    let current = st.current(&w.game_id, w.profile_slot.as_deref());
+    if !opts.force && w.rev != current.rev {
+        // Someone saved since this client last looked: send it the current state to redo its change on.
+        return (StatusCode::CONFLICT, Json(current)).into_response();
+    }
+    w.rev = current.rev + 1;
     if let Some(store) = &st.store
         && let Err(e) = store.save(&w)
     {
         tracing::error!("saving waypoints: {e:#}");
         return (StatusCode::INTERNAL_SERVER_ERROR, "could not save waypoints").into_response();
     }
-    st.hub.set_waypoints(w.clone());
+    // Only the slot being shown is broadcast; a write for another slot just lands in its file.
+    let shown = st.hub.waypoints();
+    if shown.game_id == w.game_id && shown.profile_slot == w.profile_slot {
+        st.hub.set_waypoints(w.clone());
+    }
     Json(w).into_response()
 }
 
@@ -213,7 +318,8 @@ mod tests {
 
     fn state(store: Option<WaypointStore>) -> AppState {
         let demo = load_pack(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/demo")).unwrap();
-        AppState { hub: Hub::new(WaypointState::default()), packs: Arc::new(vec![demo]), active: Some(0), store }
+        let hub = Hub::new(WaypointState { game_id: "demo".into(), ..Default::default() });
+        AppState::new(hub, vec![demo], Some(0), store)
     }
 
     async fn get(app: Router, uri: &str) -> (StatusCode, Vec<u8>) {
@@ -266,27 +372,113 @@ mod tests {
         }
     }
 
+    async fn post(app: Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let res = app
+            .oneshot(
+                Request::post(uri).header(header::CONTENT_TYPE, "application/json").body(Body::from(body.to_string())).unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn pin(id: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "scene_id": "meadow", "coords": [1, 0, 2], "kind": "star"})
+    }
+
+    /// Two phones edit the same slot: the second one, still on the old revision, is refused with the current state.
+    #[tokio::test]
+    async fn stale_write_gets_conflict_and_current_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(Some(WaypointStore::new(dir.path())));
+        let app = router(st.clone());
+        let (s, a) = post(app.clone(), "/api/waypoints", serde_json::json!({"rev": 0, "user_pins": [pin("a")]})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(a["rev"], 1);
+        let (s, cur) = post(app.clone(), "/api/waypoints", serde_json::json!({"rev": 0, "found": ["m1"]})).await;
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert_eq!(cur["rev"], 1);
+        assert_eq!(cur["user_pins"][0]["id"], "a");
+        // Redone on the current state, it goes through and keeps the other phone's pin.
+        let (s, b) =
+            post(app.clone(), "/api/waypoints", serde_json::json!({"rev": 1, "user_pins": [pin("a")], "found": ["m1", "m1"]})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(b["rev"], 2);
+        assert_eq!(b["found"], serde_json::json!(["m1"]));
+        assert_eq!(st.hub.waypoints().rev, 2);
+        // `force` overwrites whatever is there.
+        let (s, c) = post(app, "/api/waypoints?force=true", serde_json::json!({"rev": 0})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(c["rev"], 3);
+    }
+
+    #[tokio::test]
+    async fn bad_pins_are_refused() {
+        let app = router(state(None));
+        let mut p = pin("a");
+        p["label"] = serde_json::json!("x".repeat(300));
+        let (s, _) = post(app.clone(), "/api/waypoints", serde_json::json!({"user_pins": [p]})).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+        let (s, _) = post(app, "/api/waypoints", serde_json::json!({"user_pins": [pin("")]})).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// The shown waypoints follow the frame's save slot, and each slot keeps its own pins and ticks.
+    #[tokio::test]
+    async fn waypoints_follow_the_save_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WaypointStore::new(dir.path());
+        let mut saved = store.load("demo", Some("02")).unwrap();
+        saved.found = vec!["m1".into()];
+        saved.rev = 7;
+        store.save(&saved).unwrap();
+
+        let st = state(Some(store.clone()));
+        let mut rx = st.hub.subscribe_waypoints();
+        spawn_slot_follower(st.clone());
+        let frame = |slot: &str| -> gameatlas_protocol::TelemetryFrame {
+            serde_json::from_value(serde_json::json!({"game_id": "demo", "session": {"profile_slot": slot}})).unwrap()
+        };
+        let wait = async |rx: &mut tokio::sync::watch::Receiver<WaypointState>| {
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx.changed()).await.unwrap().unwrap();
+            rx.borrow_and_update().clone()
+        };
+        st.hub.publish(frame("02"));
+        let w = wait(&mut rx).await;
+        assert_eq!((w.profile_slot.as_deref(), w.rev, w.found.len()), (Some("02"), 7, 1));
+
+        // A pin dropped in slot 01 stays in slot 01.
+        st.hub.publish(frame("01"));
+        assert_eq!(wait(&mut rx).await.profile_slot.as_deref(), Some("01"));
+        let body = serde_json::json!({"profile_slot": "01", "rev": 0, "user_pins": [pin("p")]});
+        assert_eq!(post(router(st.clone()), "/api/waypoints", body).await.0, StatusCode::OK);
+        wait(&mut rx).await;
+        st.hub.publish(frame("02"));
+        let w = wait(&mut rx).await;
+        assert_eq!(w.profile_slot.as_deref(), Some("02"));
+        assert!(w.user_pins.is_empty());
+        assert_eq!(store.load("demo", Some("01")).unwrap().user_pins[0].id, "p");
+    }
+
     #[tokio::test]
     async fn waypoints_are_saved_and_broadcast() {
         let dir = tempfile::tempdir().unwrap();
         let store = WaypointStore::new(dir.path());
         let st = state(Some(store.clone()));
         let mut rx = st.hub.subscribe_waypoints();
-        let body = r#"{"profile_slot":"01","user_pins":[{"id":"a","scene_id":"meadow","coords":[1,0,2],"kind":"star"}]}"#;
-        let res = router(st)
-            .oneshot(
-                Request::post("/api/waypoints")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        // The shown slot (none yet): saved and broadcast.
+        let (s, _) = post(router(st.clone()), "/api/waypoints", serde_json::json!({"user_pins": [pin("a")]})).await;
+        assert_eq!(s, StatusCode::OK);
         rx.changed().await.unwrap();
-        assert_eq!(rx.borrow().user_pins.len(), 1);
-        let saved = store.load("demo", Some("01")).unwrap();
-        assert_eq!(saved.user_pins[0].id, "a");
+        assert_eq!(rx.borrow_and_update().user_pins.len(), 1);
+        assert_eq!(store.load("demo", None).unwrap().user_pins[0].id, "a");
+        // Another slot: saved to its own file, not broadcast over the shown one.
+        let (s, _) = post(router(st.clone()), "/api/waypoints", serde_json::json!({"profile_slot": "01", "user_pins": [pin("b")]})).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(store.load("demo", Some("01")).unwrap().user_pins[0].id, "b");
     }
 
     #[tokio::test]

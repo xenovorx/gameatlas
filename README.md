@@ -32,7 +32,17 @@ It prints the LAN address and a QR code; open it on your phone (same Wi-Fi). Opt
 
 The phone shows Link live with the right area, floor and age, every chest, Gold Skulltula, heart piece, exit and shop,
 a list per area and an overview of all areas. Heart pieces with a named save flag tick off by themselves; chests and
-Skulltulas are ticked by hand for now (saved in the browser, per save slot).
+Skulltulas are ticked by hand for now (saved on the server per save slot, so every phone and PC sees the same ticks).
+
+## Pins and waypoint
+
+Long-press the map (right-click on a computer), or tap 📍 and then the map, to drop a pin: pick a symbol, add a label,
+**Save pin** or **Go here**. **Go here** on a pin, a dropped point or any marker's popup sets the waypoint: a ring
+on the map, a dashed line from the player, and a chip with the distance and direction (tap it to show the waypoint,
+✕ to clear it). Pins, the waypoint and hand ticks are saved per game and **save slot** in
+`<state-dir>/<game>/<slot>/waypoints.json` (default `~/.local/share/gameatlas/state`); when the game reports another
+slot the map switches to that slot's file. Two devices can edit at once: each write carries the `rev` it was based on,
+and a stale one is refused (409) with the current state, redone on it and sent again.
 
 ## Layout
 
@@ -54,7 +64,7 @@ Skulltulas are ticked by hand for now (saved in the browser, per save slot).
 | `GET /api/state` | `{frame, waypoints}` |
 | `GET /api/packs/{id}/assets/{path}` | Pack images |
 | `GET /ws` | WebSocket: `{"type":"hello"}`, then `frame` / `waypoints` messages |
-| `POST /api/waypoints` | Replace the pins; saved to `<state-dir>/<game>/<slot>/waypoints.json` |
+| `POST /api/waypoints` | Replace one slot's `WaypointState` (pins, `active_waypoint`, `found`); `rev` must match the saved one (else 409 with the current state; `?force=true` skips the check). Saved to `<state-dir>/<game>/<slot>/waypoints.json` |
 
 ## Telemetry file
 
@@ -72,7 +82,8 @@ target (the watcher also copes with in-place writes):
 
 A pack is a folder with `manifest.json` (scenes, image layers with `world_bounds`
 `[[min_x, min_z], [max_x, max_z]]`, optional `floor_id` / `y_range` / `when: {"era": …}`), and
-`markers.json`. See `packs/demo`. Packs for real games live outside this repo and are built from
+`markers.json`. Optional manifest fields for the UI: `player_name` (default "Player") and `fit_zoom_offset` (zoom
+steps added after fitting a new picture, for pictures with wide empty margins). See `packs/demo`. Packs for real games live outside this repo and are built from
 the player's own game files: never commit game assets here.
 
 ## Licences

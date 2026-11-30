@@ -72,6 +72,7 @@ mod tests {
             coords: [1.0, 0.0, 2.0],
             kind: Some("star".into()),
             label: None,
+            marker_id: None,
         });
         store.save(&w).unwrap();
         assert_eq!(store.load("demo", Some("01")).unwrap().user_pins.len(), 1);
