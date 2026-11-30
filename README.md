@@ -40,6 +40,9 @@ Live position comes from a small UE4SS Lua mod, see `collectors/stellar-blade-ue
 with `gameatlas --stellar-blade --telemetry-file <the mod's file> --save-dir <SaveGames/<Steam ID>>`; pins and ticks
 follow the newest save slot (`--slot N` to pick one).
 
+The save is read (never written) each time the game writes it: opened boxes, records, corpses, cores, items, cans and
+used camps show as done, following the pack's `save_rules.toml`. With the game closed, the map shows your last camp.
+
 Build the map pack from your own copy of the game (the files are only read). The type map `Mappings.usmap` is dumped
 from the running game by the UE4SS mod; dump it again after a game update:
 

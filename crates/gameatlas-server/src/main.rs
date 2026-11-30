@@ -3,8 +3,8 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use gameatlas_core::{
-    FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, StellarBladeCollector, WaypointStore,
-    discover_packs, load_pack, longshot, spawn_collector, stellar_blade,
+    FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, SaveRules, StellarBladeCollector,
+    WaypointStore, discover_packs, load_pack, longshot, spawn_collector, stellar_blade,
 };
 use gameatlas_server::{AppState, router, spawn_slot_follower};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -40,7 +40,7 @@ struct Args {
     #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["mock", "telemetry_file"])]
     longshot: Option<PathBuf>,
     /// Follow Stellar Blade: the UE4SS mod's file (`--telemetry-file`) for the live position, and the save
-    /// folder (`--save-dir`) for the save slot.
+    /// folder (`--save-dir`) for the save slot and what is done.
     #[arg(long, requires_all = ["telemetry_file", "save_dir"], conflicts_with_all = ["mock", "longshot"])]
     stellar_blade: bool,
     /// Stellar Blade's save folder (`.../SB/Saved/SaveGames/<Steam ID>`).
@@ -152,10 +152,18 @@ async fn main() -> Result<()> {
         let Some(i) = active else { bail!("--mock needs a pack (none found)") };
         spawn_collector(MockCollector::new(packs[i].bundle.clone()), hub.clone());
     } else if let (true, Some(path), Some(saves)) = (args.stellar_blade, &args.telemetry_file, &args.save_dir) {
-        if !active.is_some_and(|i| packs[i].bundle.manifest.game_id == stellar_blade::GAME_ID) {
+        let pack = active.map(|i| &packs[i]).filter(|p| p.bundle.manifest.game_id == stellar_blade::GAME_ID);
+        if pack.is_none() {
             tracing::warn!("no {} pack: there is no map to show the player on", stellar_blade::GAME_ID);
         }
-        spawn_collector(StellarBladeCollector::new(path, saves, args.slot), hub.clone());
+        let rules = match pack {
+            Some(p) => SaveRules::load(&p.dir)?.unwrap_or_else(|| {
+                tracing::warn!("the pack has no save_rules.toml: only items and cans will show as done");
+                Default::default()
+            }),
+            None => SaveRules::default(),
+        };
+        spawn_collector(StellarBladeCollector::new(path, saves, args.slot).with_rules(rules), hub.clone());
     } else if let Some(path) = &args.telemetry_file {
         spawn_collector(FileWatcherCollector::new(path), hub.clone());
     } else if let Some(arg) = &args.longshot {
