@@ -155,9 +155,14 @@ impl Translator {
     }
 
     /// Take the flags of a newly written save. Returns true if what is collected changed.
+    ///
+    /// The save holds everything collected up to its write, so the flags seen live are dropped: the current
+    /// scene's flags and the memory table are read again within a second. A flag the game lost (an older save
+    /// loaded without saving) then stops showing at the next save instead of staying until the game closes.
     pub fn on_save(&mut self, update: &SaveUpdate) -> bool {
         let before = self.progress_flags();
         self.saved = self.rules.save_flags.iter().filter(|f| update.file.is_set(f)).cloned().collect();
+        self.collected.clear();
         if self.slot.is_none() {
             self.slot = Some(update.slot.clone());
         }
@@ -188,12 +193,14 @@ impl Translator {
         let (scene_id, map_era) = split_map(&map);
         let scene = self.rules.scenes.get(scene_id);
 
-        // Progress flags read in this scene.
+        // Progress flags read in this scene: their live values are the truth (a reload can clear one).
         if let (Some(scene), Some(values)) = (scene, game["flags"].as_object()) {
             for (name, progress) in &scene.flags {
-                if values.get(&wire_name(name)).is_some_and(truthy) {
-                    self.collected.insert(progress.clone());
-                }
+                match values.get(&wire_name(name)) {
+                    Some(v) if truthy(v) => self.collected.insert(progress.clone()),
+                    Some(_) => self.collected.remove(progress),
+                    None => false,
+                };
             }
         }
 
@@ -603,6 +610,23 @@ mod tests {
         tr.frame(&g).unwrap();
         let f = tr.frame(&json!({"map":"FireTemple","pos":[0.0,100.0,24.0],"age":"adult","flags":{"DungeonRoom":0}})).unwrap();
         assert_eq!(f.progress.flags_set, vec!["gd:HyruleField_Enemy_Scrub_Business_HeartPiece_01".to_string()]);
+    }
+
+    #[test]
+    fn reload_drops_unsaved_live_ticks() {
+        let hp = "HyruleField_Enemy_Scrub_Business_HeartPiece_01";
+        let mut tr = Translator::new(rules(), North::NegZ);
+        let mut g = sample();
+        g["flags"][hp] = json!(true);
+        tr.frame(&g).unwrap();
+        // Reloaded in the same scene: the live value reads 0 again.
+        assert!(tr.frame(&sample()).unwrap().progress.flags_set.is_empty());
+        // Reloaded and left the scene: the next save (which lacks the flag) drops it.
+        tr.frame(&g).unwrap();
+        tr.frame(&json!({"map":"FireTemple","flags":{"DungeonRoom":0}})).unwrap();
+        let file = crate::longshot_save::SaveFile::parse(&crate::longshot_save::synthetic_save(&[], &[])).unwrap();
+        assert!(tr.on_save(&SaveUpdate { file, slot: "01".into(), mtime_ms: 1 }));
+        assert!(tr.progress_flags().is_empty());
     }
 
     #[test]
