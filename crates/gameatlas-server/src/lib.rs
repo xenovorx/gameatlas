@@ -254,7 +254,7 @@ async fn ws_session(mut socket: ws::WebSocket, st: AppState) {
     let mut waypoints = st.hub.subscribe_waypoints();
     let game_id = st.active_pack().map(|p| p.bundle.manifest.game_id.clone());
 
-    let mut hello = vec![to_msg(&ServerMessage::Hello { protocol: PROTOCOL_VERSION, game_id })];
+    let mut hello = vec![to_msg(&ServerMessage::Hello { protocol: PROTOCOL_VERSION, game_id, now_ms: gameatlas_core::now_ms() })];
     if let Some(f) = frames.borrow_and_update().clone() {
         hello.push(to_msg(&ServerMessage::Frame { frame: f }));
     }
@@ -494,7 +494,9 @@ mod tests {
             let m = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
             serde_json::from_str(m.to_text().unwrap()).unwrap()
         };
-        assert_eq!(next().await["type"], "hello");
+        let hello = next().await;
+        assert_eq!(hello["type"], "hello");
+        assert!(hello["now_ms"].as_u64().unwrap() > 0);
         assert_eq!(next().await["type"], "waypoints");
         hub.publish(serde_json::from_str(r#"{"game_id":"demo","ts_ms":42}"#).unwrap());
         let f = next().await;

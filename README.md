@@ -34,6 +34,12 @@ The phone shows Link live with the right area, floor and age, every chest, Gold 
 a list per area and an overview of all areas. Heart pieces with a named save flag tick off by themselves; chests and
 Skulltulas are ticked by hand for now (saved on the server per save slot, so every phone and PC sees the same ticks).
 
+## Stellar Blade
+
+Live position comes from a small UE4SS Lua mod, see `collectors/stellar-blade-ue4ss/`. Run the server next to the game
+with `gameatlas --stellar-blade --telemetry-file <the mod's file> --save-dir <SaveGames/<Steam ID>>`; pins and ticks
+follow the newest save slot (`--slot N` to pick one). The map pack builder is not written yet.
+
 ## Pins and waypoint
 
 Long-press the map (right-click on a computer), or tap 📍 and then the map, to drop a pin: pick a symbol, add a label,
@@ -49,7 +55,7 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 | Path | What |
 |---|---|
 | `crates/gameatlas-protocol` | JSON contracts: `TelemetryFrame`, `WaypointState`, `PackManifest`, `LayerDef`, `MarkerDef` |
-| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file), pack loader, waypoint store |
+| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file, Longshot, Stellar Blade), pack loader, waypoint store |
 | `crates/gameatlas-server` | `axum` HTTP + WebSocket server and the `gameatlas` binary; embeds `web/` |
 | `web/` | Plain HTML/CSS/JS + Leaflet 1.9.4 (`CRS.Simple`), no build step |
 | `crates/gameatlas-pack-oot-longshot` | Builds the Longshot pack from the player's romfs (zstd + dictionaries, SARC, BYML, Switch 2 BNTX/ASTC) |
@@ -63,7 +69,7 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 | `GET /api/packs` | Packs found |
 | `GET /api/state` | `{frame, waypoints}` |
 | `GET /api/packs/{id}/assets/{path}` | Pack images |
-| `GET /ws` | WebSocket: `{"type":"hello"}`, then `frame` / `waypoints` messages |
+| `GET /ws` | WebSocket: `{"type":"hello",…,"now_ms":…}` (the server's clock), then `frame` / `waypoints` messages |
 | `POST /api/waypoints` | Replace one slot's `WaypointState` (pins, `active_waypoint`, `found`); `rev` must match the saved one (else 409 with the current state; `?force=true` skips the check). Saved to `<state-dir>/<game>/<slot>/waypoints.json` |
 
 ## Telemetry file

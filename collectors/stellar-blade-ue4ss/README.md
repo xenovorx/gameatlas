@@ -1,13 +1,16 @@
-# Stellar Blade live position (UE4SS Lua mod), DRAFT
+# Stellar Blade live position (UE4SS Lua mod)
 
 `GameAtlasTelemetry` is a [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) Lua mod that writes a GameAtlas
 `TelemetryFrame` about 5 times a second: the current world (`scene_id`), Eve's position and facing.
-GameAtlas follows it with:
+GameAtlas follows it, together with the save folder (so pins and ticks are kept per save slot), with:
 
 ```sh
-gameatlas --telemetry-file ~/.local/share/gameatlas/telemetry/stellar-blade.json
+gameatlas --stellar-blade \
+  --telemetry-file ~/.local/share/gameatlas/telemetry/stellar-blade.json \
+  --save-dir "<Steam>/steamapps/compatdata/3489700/pfx/drive_c/users/steamuser/AppData/Local/SB/Saved/SaveGames/<your Steam ID>"
 ```
 
+The slot is the newest `StellarBladeSaveNN.sav` by modification time; `--slot N` picks one by hand.
 
 ## Install (Steam on Linux, Proton)
 
@@ -19,7 +22,8 @@ gameatlas --telemetry-file ~/.local/share/gameatlas/telemetry/stellar-blade.json
    sets `dwmapi=n,b` when `SB/Binaries/Win64/ue4ss/` exists. With other Protons add
    `WINEDLLOVERRIDES="dwmapi=n,b" %command%` to the launch options.
 4. Optional: `GAMEATLAS_TELEMETRY='Z:\path\to\file.json'` in the launch options picks the output file.
-   The default is `~/.local/share/gameatlas/telemetry/stellar-blade.json` (the folder must exist), found
+   The default is `~/.local/share/gameatlas/telemetry/stellar-blade.json` (the folder must exist; GameAtlas creates
+   the folder of its `--telemetry-file`), found
    through `HOME` or Wine's `WINEHOMEDIR`. Proton does not pass `HOME`; if neither is set the mod writes
    `gameatlas-telemetry.json` next to `SB-Win64-Shipping.exe`. `ue4ss/UE4SS.log` says which path it uses.
 5. Game version 2026-11 (Steam build `26123051`): UE4SS Build 6 crashes the game at start
@@ -39,5 +43,6 @@ UE4SS writes `ue4ss/Mappings.usmap`.
 ## Coordinates
 
 Unreal is Z-up and in centimetres. GameAtlas maps use `coords[0]`/`coords[2]` as the map plane and
-`coords[1]` as height, so the frame carries `[X, Z, Y]` in metres. The raw values are in
-`context.ue_cm` and `context.ue_yaw`. Which way map-up points depends on the pack's pictures (not made yet).
+`coords[1]` as height, and the game's own map has world +Y to the right and +X up. So the frame carries
+`[Y, Z, X]` in metres, `heading_deg` is the Unreal yaw (0-360, clockwise from map-up), and a pack uses
+`"north": "+z"`. The raw values are in `context.ue_cm` and `context.ue_yaw`.

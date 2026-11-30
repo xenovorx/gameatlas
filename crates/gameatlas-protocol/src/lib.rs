@@ -269,7 +269,13 @@ pub struct PackBundle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
-    Hello { protocol: u32, game_id: Option<String> },
+    /// `now_ms` is the server's clock, so a client can judge a frame's `ts_ms` even if its own clock differs.
+    Hello {
+        protocol: u32,
+        game_id: Option<String>,
+        #[serde(default)]
+        now_ms: u64,
+    },
     Frame { frame: TelemetryFrame },
     Waypoints { waypoints: WaypointState },
 }
@@ -315,8 +321,8 @@ mod tests {
     #[test]
     fn north_and_server_message_tags() {
         assert_eq!(serde_json::to_string(&North::NegZ).unwrap(), r#""-z""#);
-        let m = ServerMessage::Hello { protocol: 1, game_id: None };
-        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"type":"hello","protocol":1,"game_id":null}"#);
+        let m = ServerMessage::Hello { protocol: 1, game_id: None, now_ms: 5 };
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"type":"hello","protocol":1,"game_id":null,"now_ms":5}"#);
         let w: WaypointState = serde_json::from_str("{}").unwrap();
         assert_eq!(w.v, PROTOCOL_VERSION);
     }
