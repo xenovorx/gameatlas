@@ -14,6 +14,8 @@
 }
 
 * { box-sizing: border-box; }
+/* `hidden` must win over the display rules below (.chip, .row). */
+[hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
   font: 15px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
 
