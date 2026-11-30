@@ -11,8 +11,6 @@
 -- coords[2] as the map plane with coords[1] as height, and the game's map has world +Y to the
 -- right and +X up. So the frame carries [Y, Z, X] in metres, for a pack with north "+z".
 
-local UEHelpers = require("UEHelpers")
-
 local INTERVAL_MS = 200
 
 local SUFFIX = "\\.local\\share\\gameatlas\\telemetry\\stellar-blade.json"
@@ -33,6 +31,11 @@ end
 
 local OUT = os.getenv("GAMEATLAS_TELEMETRY") or default_path()
 
+-- Our own reference to the player controller, dropped on every map load and player restart. Not
+-- UEHelpers' cached controller and world: after travelling they point at freed objects, and even
+-- IsValid() on them crashed the game (twice, 2026-11-30).
+local controller = nil
+
 local function num(v)
     if v ~= v or v == math.huge or v == -math.huge then return "0" end
     return string.format("%.3f", v)
@@ -52,14 +55,24 @@ local function warn_once(msg)
     end
 end
 
+local function find_controller()
+    for _, c in ipairs(FindAllOf("PlayerController") or {}) do
+        if c:IsValid() and (c.IsPlayerController and c:IsPlayerController() or c:IsLocalPlayerController()) then
+            local pawn = c.Pawn
+            if pawn and pawn:IsValid() then return c end
+        end
+    end
+    return nil
+end
+
 local function sample()
-    local pc = UEHelpers.GetPlayerController()
-    if not pc or not pc:IsValid() then return nil end
-    local pawn = pc.Pawn
+    if not controller or not controller:IsValid() then controller = find_controller() end
+    if not controller then return nil end
+    local pawn = controller.Pawn
     if not pawn or not pawn:IsValid() then return nil end
     local loc = pawn:K2_GetActorLocation()
     local rot = pawn:K2_GetActorRotation()
-    local world = UEHelpers.GetWorld()
+    local world = controller:GetWorld()
     local scene = world and world:IsValid() and world:GetFName():ToString() or "unknown"
     -- Unreal yaw: 0 = +X (map up), grows toward +Y (map right): already clockwise from map-up.
     local yaw = rot.Yaw % 360
@@ -88,13 +101,12 @@ local function check_dump_flag()
     DumpUSMAP()
 end
 
--- Loading screens. UE4SS runs an ExecuteInGameThread callback on whichever thread next calls into
--- the engine; during a loading screen that can be the loading-screen thread, and reading the pawn
--- there while the level is swapped crashed the game (2026-11-30, SlateLoadingThread). So nothing
--- is sampled from the start of a map load until a few seconds after it.
+-- Loading screens: nothing is sampled from the start of a map load until a few seconds after it.
+-- UE4SS may also run an ExecuteInGameThread callback on the loading-screen thread, hence the
+-- thread check.
 -- Both guards give up if they never let go, so a UE4SS quirk can't silence the mod for good.
 local SETTLE_TICKS = 25 -- 5 s
-local LOAD_TIMEOUT_TICKS = 300 -- 60 s without the "load finished" hook
+local LOAD_TIMEOUT_TICKS = 300 -- 60 s without any sign that the load finished
 local THREAD_CHECK_TRIES = 25
 local loading = false
 local loading_ticks = 0
@@ -102,17 +114,27 @@ local settle = 0
 
 local function log(msg) print("[GameAtlasTelemetry] " .. msg .. "\n") end
 
+local function load_finished()
+    controller = nil
+    if not loading then return end
+    loading, settle = false, SETTLE_TICKS
+    log("map load finished")
+end
+
 local hooked, hook_err = pcall(function()
     RegisterLoadMapPreHook(function()
         loading, loading_ticks = true, 0
+        controller = nil
         log("map load started")
     end)
-    RegisterLoadMapPostHook(function()
-        loading, settle = false, SETTLE_TICKS
-        log("map load finished")
-    end)
 end)
-if not hooked then warn_once("no map load hooks: " .. tostring(hook_err)) end
+if not hooked then warn_once("no map load hook: " .. tostring(hook_err)) end
+-- RegisterLoadMapPostHook never fires with this game (seen 2026-11-30). ClientRestart does: the
+-- player controller gets its pawn in the new level.
+local ended, end_err = pcall(function()
+    RegisterHook("/Script/Engine.PlayerController:ClientRestart", load_finished)
+end)
+if not ended then warn_once("no end-of-load hook: " .. tostring(end_err)) end
 
 local seen_game_thread, refused = false, 0
 local function on_game_thread()
