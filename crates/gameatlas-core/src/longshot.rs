@@ -3,11 +3,17 @@
 //!
 //! The bridge is opt-in: one line `HOS_CONTROL=longshot.sock` in the game folder's `longshot_env.txt` opens
 //! `<game folder>/longshot.sock` (Windows: `\\.\pipe\longshot.sock`). The collector reconnects while the game starts,
-//! stops and restarts, and never sends anything but `saves` and `subscribe`.
+//! stops and restarts, and never sends anything but `saves`, `subscribe` and (for instant 64-bit flags) `mem_read`.
+//!
+//! Collectibles come from three places ([`crate::longshot_save`] has the formats):
+//! - `subscribe`: the scene's 32-bit flags, live.
+//! - `progress.sav`: every flag of the pack, on each save or autosave, also while the game is closed.
+//! - `mem_read`, only if the user set `HOS_CONTROL_MEM=ro`: the 64-bit flags before they are saved.
 //!
 //! Per-pack knowledge (which floor a dungeon room is on, which save flags mark a marker collected) comes from the
 //! pack's `longshot.json` ([`LongshotRules`]), written by `gameatlas-pack-oot-longshot`.
 
+use crate::longshot_save::{SaveUpdate, SaveWatch, b64_key, default_save_root, mem, murmur3};
 use crate::{Collector, Hub, geo, now_ms};
 use anyhow::{Context, Result};
 use gameatlas_protocol::{Location, North, Progress, Session, Source, TelemetryFrame};
@@ -23,6 +29,12 @@ pub const GAME_ID: &str = "oot-longshot";
 pub const RULES_FILE: &str = "longshot.json";
 /// Flag names the bridge accepts per subscription.
 const MAX_FLAGS: usize = 64;
+/// The longest flag name it accepts; one longer name makes it refuse the whole subscription (it takes the hash instead).
+const MAX_FLAG_NAME: usize = 47;
+/// How often `progress.sav` is checked for a newer write.
+const SAVE_POLL: Duration = Duration::from_secs(1);
+/// How often the 64-bit flag table is read from memory, when that is allowed.
+const MEM_POLL: Duration = Duration::from_secs(2);
 /// The Int flag holding the dungeon room index (MurmurHash3 `0x9b529f63`).
 const ROOM_FLAG: &str = "DungeonRoom";
 /// Flags that change on every sample (timers): never useful as hints.
@@ -34,6 +46,9 @@ pub struct LongshotRules {
     /// Keyed by GameAtlas scene id (the bridge's map name without `_Child` / `_Adult`).
     #[serde(default)]
     pub scenes: BTreeMap<String, SceneRules>,
+    /// Every marker's progress flag (`gd:<name>` or `b64:<key>`), read from `progress.sav` for all scenes at once.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub save_flags: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -84,8 +99,12 @@ pub fn socket_path(arg: Option<&Path>) -> PathBuf {
 pub struct Translator {
     rules: LongshotRules,
     north: North,
-    /// Progress flags seen set during this connection (they are only read while in their scene).
+    /// Progress flags seen set live during this connection (they may not be saved yet).
     collected: BTreeSet<String>,
+    /// Progress flags set in the newest `progress.sav`.
+    saved: BTreeSet<String>,
+    /// Where that save is; kept across connections.
+    pub save: SaveWatch,
     /// Newest save slot, from `saves` (what Continue loads).
     pub slot: Option<String>,
     /// Map name from the last `map` event or sample.
@@ -102,7 +121,7 @@ impl Translator {
     pub fn flags_for(&self, map: Option<&str>) -> Vec<String> {
         let mut out = vec![ROOM_FLAG.to_string()];
         if let Some(scene) = map.map(|m| split_map(m).0).and_then(|s| self.rules.scenes.get(s)) {
-            out.extend(scene.flags.keys().take(MAX_FLAGS - 1).cloned());
+            out.extend(scene.flags.keys().take(MAX_FLAGS - 1).map(|n| wire_name(n)));
         }
         out
     }
@@ -130,6 +149,36 @@ impl Translator {
         }
     }
 
+    /// Everything known to be collected: the save's flags and the ones seen live since.
+    pub fn progress_flags(&self) -> Vec<String> {
+        self.saved.union(&self.collected).cloned().collect()
+    }
+
+    /// Take the flags of a newly written save. Returns true if what is collected changed.
+    pub fn on_save(&mut self, update: &SaveUpdate) -> bool {
+        let before = self.progress_flags();
+        self.saved = self.rules.save_flags.iter().filter(|f| update.file.is_set(f)).cloned().collect();
+        if self.slot.is_none() {
+            self.slot = Some(update.slot.clone());
+        }
+        before != self.progress_flags()
+    }
+
+    /// The 64-bit keys the pack's markers wait for.
+    fn wanted_keys(&self) -> BTreeSet<u64> {
+        self.rules.save_flags.iter().filter_map(|f| b64_key(f)).collect()
+    }
+
+    /// Note 64-bit keys read true from memory. Returns true if any is new.
+    fn on_keys(&mut self, keys: &[u64]) -> bool {
+        let mut new = false;
+        for k in keys {
+            let flag = format!("b64:{k}");
+            new |= !self.saved.contains(&flag) && self.collected.insert(flag);
+        }
+        new
+    }
+
     /// One `oot` event's `game` object to a frame (None while the map is unknown).
     pub fn frame(&mut self, game: &Value) -> Option<TelemetryFrame> {
         if let Some(m) = game["map"].as_str() {
@@ -142,7 +191,7 @@ impl Translator {
         // Progress flags read in this scene.
         if let (Some(scene), Some(values)) = (scene, game["flags"].as_object()) {
             for (name, progress) in &scene.flags {
-                if values.get(name).is_some_and(truthy) {
+                if values.get(&wire_name(name)).is_some_and(truthy) {
                     self.collected.insert(progress.clone());
                 }
             }
@@ -206,9 +255,14 @@ impl Translator {
                     .map(|f| geo::normalize_deg((geo::heading_from_yaw_z0_x90(f, self.north) * 10.0).round() / 10.0)),
             }),
             context,
-            progress: Progress { flags_set: self.collected.iter().cloned().collect(), counters },
+            progress: Progress { flags_set: self.progress_flags(), counters },
         })
     }
+}
+
+/// How a flag is asked for, and keyed in the replies: its name, or `0x` and its hash when the name is too long.
+fn wire_name(name: &str) -> String {
+    if name.len() <= MAX_FLAG_NAME { name.to_string() } else { format!("0x{:08x}", murmur3(name)) }
 }
 
 fn truthy(v: &Value) -> bool {
@@ -242,8 +296,12 @@ impl Collector for LongshotCollector {
 
     async fn run(self, hub: Hub) -> Result<()> {
         let mut tr = Translator::new(self.rules.clone(), self.north);
+        if !self.rules.save_flags.is_empty() {
+            tr.save = SaveWatch::new(default_save_root());
+        }
         let mut waiting_logged = false;
         loop {
+            check_save(&mut tr, &hub);
             match connect(&self.socket).await {
                 Ok(stream) => {
                     waiting_logged = false;
@@ -289,6 +347,94 @@ fn subscribe_line(id: u64, tr: &Translator, every: u32) -> String {
     format!("{req}\n")
 }
 
+/// If a newer save was written, publish the last frame again with its progress. The frame keeps its sample time,
+/// so a closed game does not look live.
+fn check_save(tr: &mut Translator, hub: &Hub) {
+    let Some(update) = tr.save.poll() else { return };
+    if !tr.on_save(&update) {
+        return;
+    }
+    tracing::info!("longshot: slot {}: {} collectibles saved", update.slot, tr.saved.len());
+    republish(tr, hub, update.mtime_ms);
+}
+
+/// Publish the current progress on the last frame, or on one with no position when there is none.
+fn republish(tr: &Translator, hub: &Hub, ts_ms: u64) {
+    let mut frame = hub.latest().filter(|f| f.game_id == GAME_ID).unwrap_or_else(|| TelemetryFrame {
+        v: gameatlas_protocol::PROTOCOL_VERSION,
+        game_id: GAME_ID.into(),
+        source: Source::SaveWatcher,
+        ts_ms,
+        session: Session { profile_slot: tr.slot.clone() },
+        location: None,
+        context: BTreeMap::new(),
+        progress: Progress::default(),
+    });
+    frame.progress.flags_set = tr.progress_flags();
+    hub.publish(frame);
+}
+
+/// Reading the 64-bit flag table: three pointer hops, then the entries. One request is in flight at a time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MemStep {
+    Holder,
+    Manager,
+    Table,
+    Entries,
+}
+
+struct MemPoll {
+    wanted: BTreeSet<u64>,
+    /// The request waiting for its reply.
+    pending: Option<(u64, MemStep)>,
+    /// The bridge refused memory reads: don't ask again on this connection.
+    off: bool,
+}
+
+/// What to do after a `mem_read` reply.
+enum MemNext {
+    Read(MemStep, u64, u64),
+    Keys(Vec<u64>),
+    Stop,
+}
+
+impl MemPoll {
+    fn on_reply(&mut self, step: MemStep, reply: &Value) -> MemNext {
+        if reply["ok"].as_bool() != Some(true) {
+            // `forbidden`: no HOS_CONTROL_MEM. `unavailable`: this build can't. Anything else may pass.
+            self.off |= matches!(reply["error"].as_str(), Some("forbidden" | "unavailable"));
+            return MemNext::Stop;
+        }
+        let Some(data) = reply["data"].as_str().and_then(from_hex) else { return MemNext::Stop };
+        let u64_at = |o: usize| data.get(o..o + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+        // A null or tiny pointer: the game has not built the manager yet.
+        let pointer = |o: usize| u64_at(o).filter(|&p| p >= 0x10_0000);
+        let next = match step {
+            MemStep::Holder => pointer(0).map(|p| MemNext::Read(MemStep::Manager, p, 8)),
+            MemStep::Manager => pointer(0).map(|p| MemNext::Read(MemStep::Table, p + mem::TABLE_AT, 16)),
+            MemStep::Table => {
+                let count = u64_at(0).map(|v| v as u32).filter(|c| (1..=mem::MAX_ENTRIES).contains(c));
+                count.zip(pointer(8)).map(|(c, p)| MemNext::Read(MemStep::Entries, p, u64::from(c) * mem::ENTRY as u64))
+            }
+            MemStep::Entries => mem::true_keys(&data, &self.wanted).map(MemNext::Keys),
+        };
+        next.unwrap_or(MemNext::Stop)
+    }
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let nibble = |c: u8| (c as char).to_digit(16).map(|v| v as u8);
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    b.chunks_exact(2).map(|p| Some(nibble(p[0])? << 4 | nibble(p[1])?)).collect()
+}
+
+fn mem_read_line(id: u64, addr: u64, size: u64) -> String {
+    format!("{}\n", json!({"id": id, "cmd": "mem_read", "addr": addr, "size": size, "format": "hex"}))
+}
+
 /// One connection: list saves, subscribe, and turn events into frames until the bridge closes.
 pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: S, tr: &mut Translator, hub: &Hub, every: u32) -> Result<()> {
     let (rd, mut wr) = tokio::io::split(stream);
@@ -300,7 +446,31 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: S, tr: &mut Tran
     wr.write_all(subscribe_line(next_id, tr, every).as_bytes()).await?;
     next_id += 1;
 
-    while let Some(line) = lines.next_line().await? {
+    let mut memory = MemPoll { wanted: tr.wanted_keys(), pending: None, off: false };
+    let every_save = tokio::time::interval(SAVE_POLL);
+    let every_mem = tokio::time::interval(MEM_POLL);
+    tokio::pin!(every_save, every_mem);
+
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line? {
+                Some(line) => line,
+                None => break,
+            },
+            _ = every_save.tick() => {
+                check_save(tr, hub);
+                continue;
+            }
+            _ = every_mem.tick() => {
+                // Every request gets a reply (the bridge answers `timeout` itself).
+                if !memory.off && !memory.wanted.is_empty() && tr.map.is_some() && memory.pending.is_none() {
+                    wr.write_all(mem_read_line(next_id, mem::MGR_SLOT, 8).as_bytes()).await?;
+                    memory.pending = Some((next_id, MemStep::Holder));
+                    next_id += 1;
+                }
+                continue;
+            }
+        };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             tracing::debug!("longshot: unreadable line");
             continue;
@@ -334,9 +504,30 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: S, tr: &mut Tran
                 tr.state = state;
             }
             Some(_) => {}
+            None if memory.pending.is_some_and(|(id, _)| msg["id"].as_u64() == Some(id)) => {
+                let Some((_, step)) = memory.pending.take() else { continue };
+                match memory.on_reply(step, &msg) {
+                    MemNext::Read(step, addr, size) => {
+                        wr.write_all(mem_read_line(next_id, addr, size).as_bytes()).await?;
+                        memory.pending = Some((next_id, step));
+                        next_id += 1;
+                    }
+                    MemNext::Keys(keys) => {
+                        if tr.on_keys(&keys) {
+                            republish(tr, hub, now_ms());
+                        }
+                    }
+                    MemNext::Stop => {}
+                }
+            }
             None => {
                 if msg["ok"].as_bool() == Some(true) && msg.get("slots").is_some() {
+                    // The bridge knows where the saves really are.
+                    if let Some(path) = msg["path"].as_str().filter(|_| !tr.rules.save_flags.is_empty()) {
+                        tr.save.root = Some(PathBuf::from(path));
+                    }
                     tr.on_saves(&msg);
+                    check_save(tr, hub);
                 } else if msg["ok"].as_bool() == Some(false) {
                     tracing::debug!("longshot: {} {}", msg["error"], msg["message"]);
                 }
@@ -357,6 +548,7 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: S, tr: &mut Tran
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::longshot_save::synthetic_save;
     use gameatlas_protocol::WaypointState;
 
     fn rules() -> LongshotRules {
@@ -368,7 +560,7 @@ mod tests {
         let mut flags = BTreeMap::new();
         flags.insert("HyruleField_Enemy_Scrub_Business_HeartPiece_01".into(), "gd:HyruleField_Enemy_Scrub_Business_HeartPiece_01".into());
         scenes.insert("HyruleField".into(), SceneRules { rooms: vec![], flags });
-        LongshotRules { scenes }
+        LongshotRules { scenes, ..Default::default() }
     }
 
     /// A sample recorded in Phase 0 (2026-11-29).
@@ -472,5 +664,108 @@ mod tests {
         drop(swr);
         drop(lines);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    fn collectible_rules() -> LongshotRules {
+        let mut r = rules();
+        r.save_flags = ["gd:IsTreasureBoxOpen.1", "b64:7", "b64:8"].map(String::from).into();
+        r
+    }
+
+    #[test]
+    fn long_flag_names_go_by_hash() {
+        let name = "DeathMountain_Enemy_Scrub_Business_HeartPiece_01";
+        let mut scene = SceneRules::default();
+        scene.flags.insert(name.into(), format!("gd:{name}"));
+        let rules = LongshotRules { scenes: [("DeathMountainTrail".to_string(), scene)].into(), ..Default::default() };
+        let mut tr = Translator::new(rules, North::NegZ);
+        assert_eq!(tr.flags_for(Some("DeathMountainTrail_Child")), ["DungeonRoom", "0x6b8fc751"]);
+        let f = tr.frame(&json!({"map":"DeathMountainTrail_Child","flags":{"0x6b8fc751":1}})).unwrap();
+        assert_eq!(f.progress.flags_set, [format!("gd:{name}")]);
+    }
+
+    #[tokio::test]
+    async fn save_ticks_without_the_game() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("slot_03")).unwrap();
+        let save = synthetic_save(&[("IsTreasureBoxOpen.1", 1)], &[7, 99]);
+        std::fs::write(dir.path().join("slot_03/progress.sav"), save).unwrap();
+        let hub = Hub::new(WaypointState::default());
+        let mut tr = Translator::new(collectible_rules(), North::NegZ);
+        tr.save = SaveWatch::new(Some(dir.path().into()));
+        check_save(&mut tr, &hub);
+        let f = hub.latest().unwrap();
+        assert_eq!(f.progress.flags_set, ["b64:7", "gd:IsTreasureBoxOpen.1"]);
+        assert_eq!((f.source, f.session.profile_slot.as_deref()), (Source::SaveWatcher, Some("03")));
+        assert!(f.location.is_none() && f.ts_ms <= now_ms());
+        // A later live sample keeps the saved ticks.
+        let f = tr.frame(&sample()).unwrap();
+        assert_eq!(f.progress.flags_set.len(), 2);
+    }
+
+    /// Answer the collector's `mem_read`s from a fake game memory until it has read the entries.
+    async fn fake_memory(reply: impl Fn(u64, u64) -> Value) -> Vec<String> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let hub = Hub::new(WaypointState::default());
+        let mut rx = hub.subscribe_frames();
+        let task = tokio::spawn(async move {
+            let mut tr = Translator::new(collectible_rules(), North::NegZ);
+            session(client, &mut tr, &hub, 12).await
+        });
+        let (srd, mut swr) = tokio::io::split(server);
+        let mut lines = BufReader::new(srd).lines();
+        swr.write_all(b"{\"event\":\"map\",\"map\":\"HyruleField_Child\"}\n").await.unwrap();
+        let mut reads = 0;
+        while reads < 4 {
+            let req: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            if req["cmd"] != "mem_read" {
+                continue;
+            }
+            let mut r = reply(req["addr"].as_u64().unwrap(), req["size"].as_u64().unwrap());
+            r["id"] = req["id"].clone();
+            swr.write_all(format!("{r}\n").as_bytes()).await.unwrap();
+            if r["ok"] == json!(false) {
+                break;
+            }
+            reads += 1;
+        }
+        let ticked = match tokio::time::timeout(Duration::from_millis(200), rx.changed()).await {
+            Ok(_) => rx.borrow().clone().unwrap().progress.flags_set,
+            Err(_) => Vec::new(),
+        };
+        task.abort();
+        ticked
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn memory_read_ticks_64_bit_flags() {
+        fn hex(b: &[u8]) -> String {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        }
+        let ticked = fake_memory(|addr, size| {
+            let data = match addr {
+                mem::MGR_SLOT => 0x20_0000u64.to_le_bytes().to_vec(),
+                0x20_0000 => 0x30_0000u64.to_le_bytes().to_vec(),
+                0x30_0c58 => [2u64, 0x40_0000].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                0x40_0000 => {
+                    let mut d = vec![0u8; 32];
+                    d[0] = 7;
+                    d[16] = 8;
+                    d[16 + 12] = 1;
+                    d
+                }
+                other => panic!("unexpected read at {other:#x}"),
+            };
+            assert_eq!(data.len() as u64, size);
+            json!({"ok": true, "data": hex(&data)})
+        })
+        .await;
+        assert_eq!(ticked, ["b64:8"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forbidden_memory_is_silent() {
+        let ticked = fake_memory(|_, _| json!({"ok": false, "error": "forbidden"})).await;
+        assert!(ticked.is_empty());
     }
 }

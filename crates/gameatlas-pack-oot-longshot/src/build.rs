@@ -8,6 +8,9 @@
 //! - Dungeons draw one picture per floor (`<Dungeon>_<1F|B1|..>_*Main`); `MapParam`'s `Floor[i].TransY` gives each
 //!   floor's height and `Room[n].Floor` the floors of room `n` (the `DungeonRoom` flag).
 //! - Markers: chests (`TBox`), Gold Skulltulas (`CollectSign`), heart pieces (`CollectHeart`), exits and facilities.
+//! - Progress flags: a chest sets `IsTreasureBoxOpen.<InstanceID>`. A heart piece's `Type` says which flag it has:
+//!   2 its `GameDataHashName`, 1 (in a chest) `IsTreasureBoxOpen.<ActorHash>`, 0 the 64-bit key `ActorHash`. A Gold
+//!   Skulltula sets the 64-bit key `InstanceID`.
 //! - A field's `MapParam` may list a collectible for both ages when only one has it. Which age really has it comes
 //!   from the actors placed in the `Banc/*/*_{Child,Adult}_*` files (`Hash` = the marker's `InstanceID`). One area's
 //!   actors can sit in another's files (Lake Hylia's are not under its own name), so every file counts.
@@ -245,11 +248,12 @@ pub fn build(romfs: &Path, out: &Path, opts: &Options) -> Result<Summary> {
     let ids: BTreeSet<&str> = scenes.iter().map(|s| s.id.as_str()).collect();
     markers.retain(|m| ids.contains(m.scene_id.as_str()));
     rules.scenes.retain(|k, _| ids.contains(k.as_str()));
+    rules.save_flags = markers.iter().filter_map(|m| m.flag.clone()).collect();
 
     summary.scenes = scenes.len();
     summary.layers = scenes.iter().map(|s| s.layers.len()).sum();
     summary.markers = markers.len();
-    summary.flags = rules.scenes.values().map(|s| s.flags.len()).sum();
+    summary.flags = rules.save_flags.len();
 
     let categories = vec![
         cat("chest", "Chests", "#b8732e", Some(("MapIconTreasure_00", "MapIconTreasure_01"))),
@@ -384,18 +388,50 @@ fn marker(scene: &str, floor: Option<&str>, category: &str, name: String, pos: (
     }
 }
 
-/// Heart pieces: a GameData flag name (when the map has one) is a flag the bridge can read by name.
+/// Give a marker the 32-bit flag `name`, which the collector also reads live while in the scene.
+fn live_flag(m: &mut MarkerDef, name: String, rule: &mut SceneRules) {
+    let flag = format!("gd:{name}");
+    rule.flags.insert(name, flag.clone());
+    m.flag = Some(flag);
+}
+
 fn heart(scene: &str, floor: Option<&str>, h: &Value, rule: &mut SceneRules) -> Option<MarkerDef> {
     let pos = xz(&h["Trans"])?;
     let id = format!("heart-{}", h["InstanceID"].as_u64().unwrap_or(0));
     let mut m = marker(scene, floor, "heart", "Heart piece".into(), pos, id);
-    if let Some(name) = h["GameDataHashName"].as_str().filter(|n| !n.is_empty()) {
-        let flag = format!("gd:{name}");
-        rule.flags.insert(name.to_string(), flag.clone());
-        m.flag = Some(flag);
-        m.note = Some(words(name).replace(" Is Get Heart Piece", "").replace(" Get Heart Piece", ""));
+    let actor = h["ActorHash"].as_u64().filter(|&a| a != 0);
+    let name = h["GameDataHashName"].as_str().filter(|n| !n.is_empty());
+    match (h["Type"].as_i64(), name, actor) {
+        // In a chest.
+        (Some(1), _, Some(a)) => live_flag(&mut m, format!("IsTreasureBoxOpen.{a}"), rule),
+        (Some(0), _, Some(a)) => m.flag = Some(format!("b64:{a}")),
+        (_, Some(n), _) => live_flag(&mut m, n.to_string(), rule),
+        _ => {}
     }
+    m.note = name.map(|n| words(n).replace(" Is Get Heart Piece", "").replace(" Get Heart Piece", ""));
     m.spoiler = h["IsInvisible"].as_bool() == Some(true);
+    Some(m)
+}
+
+fn chest(scene: &str, floor: Option<&str>, name: String, t: &Value, fallback: String, rule: &mut SceneRules) -> Option<MarkerDef> {
+    let pos = xz(&t["Trans"])?;
+    let instance = t["InstanceID"].as_u64();
+    let mut m = marker(scene, floor, "chest", name, pos, format!("tbox-{}", instance.map_or(fallback, |i| i.to_string())));
+    if let Some(i) = instance {
+        live_flag(&mut m, format!("IsTreasureBoxOpen.{i}"), rule);
+    }
+    Some(m)
+}
+
+fn skulltula(scene: &str, floor: Option<&str>, s: &Value, fallback: u64) -> Option<MarkerDef> {
+    let pos = xz(&s["Trans"])?;
+    let instance = s["InstanceID"].as_u64();
+    let id = format!("gs-{}", instance.unwrap_or(fallback));
+    let mut m = marker(scene, floor, "skulltula", "Gold Skulltula".into(), pos, id);
+    m.flag = instance.map(|i| format!("b64:{i}"));
+    if s["IsInBox"].as_bool() == Some(true) {
+        m.note = Some("Hidden: break or uncover something to find it".into());
+    }
     Some(m)
 }
 
@@ -417,11 +453,14 @@ fn field_markers(scene: &str, p: &Value, when: &BTreeMap<String, Value>, ages: &
         } else {
             None
         };
-        // Both ages usually share a collectible: keep one marker, valid for both.
+        // Both ages usually share a marker: keep one, valid for both. Collectibles are the same only with the same id
+        // (the two frog-song heart pieces share a spot); places and exits when they share a spot.
+        let collectible = matches!(m.category.as_str(), "heart" | "skulltula" | "chest");
         if let Some(prev) = out.iter_mut().find(|o| {
-            o.scene_id == m.scene_id && o.category == m.category && (o.coords[0] - m.coords[0]).abs() < 1.0 && (o.coords[2] - m.coords[2]).abs() < 1.0
+            let same_spot = (o.coords[0] - m.coords[0]).abs() < 1.0 && (o.coords[2] - m.coords[2]).abs() < 1.0;
+            o.scene_id == m.scene_id && o.category == m.category && if collectible { o.id == m.id } else { same_spot }
         }) {
-            // Two actors on one spot (or one listed by both ages): valid for every age either one is.
+            // Listed by both ages: valid for every age either listing is.
             if prev.when != *by_actor.as_ref().unwrap_or(&m.when) {
                 prev.when.clear();
             }
@@ -436,17 +475,13 @@ fn field_markers(scene: &str, p: &Value, when: &BTreeMap<String, Value>, ages: &
         }
     }
     for (i, s) in p["CollectSignAll"].as_array().into_iter().flatten().enumerate() {
-        if let Some(pos) = xz(&s["Trans"]) {
-            let mut m = marker(scene, None, "skulltula", "Gold Skulltula".into(), pos, format!("gs-{}", s["InstanceID"].as_u64().unwrap_or(i as u64)));
-            if s["IsInBox"].as_bool() == Some(true) {
-                m.note = Some("Hidden: break or uncover something to find it".into());
-            }
+        if let Some(m) = skulltula(scene, None, s, i as u64) {
             add(m);
         }
     }
     for t in p["TBox"].as_array().into_iter().flatten() {
-        if let Some(pos) = xz(&t["Trans"]) {
-            add(marker(scene, None, "chest", "Chest".into(), pos, format!("tbox-{}", t["InstanceID"].as_u64().unwrap_or(0))));
+        if let Some(m) = chest(scene, None, "Chest".into(), t, "0".into(), rule) {
+            add(m);
         }
     }
     for e in p["EntranceAnchor"].as_array().into_iter().flatten() {
@@ -510,14 +545,10 @@ fn dungeon(ctx: &Ctx, name: &str, cap: &Value, p: &Value, markers: &mut Vec<Mark
         let f = &floors[i];
         let fid = Some(floor.as_str());
         for (n, t) in f["TBox"].as_array().into_iter().flatten().enumerate() {
-            if let Some(pos) = xz(&t["Trans"]) {
-                markers.push(marker(name, fid, "chest", "Chest".into(), pos, format!("tbox-{}", t["InstanceID"].as_u64().unwrap_or(n as u64))));
-            }
+            markers.extend(chest(name, fid, "Chest".into(), t, n.to_string(), rule));
         }
         for (n, s) in f["CollectSign"].as_array().into_iter().flatten().enumerate() {
-            if let Some(pos) = xz(&s["Trans"]) {
-                markers.push(marker(name, fid, "skulltula", "Gold Skulltula".into(), pos, format!("gs-{}", s["InstanceID"].as_u64().unwrap_or(n as u64))));
-            }
+            markers.extend(skulltula(name, fid, s, n as u64));
         }
         for h in f["CollectHeart"].as_array().into_iter().flatten() {
             if let Some(m) = heart(name, fid, h, rule) {
@@ -554,6 +585,28 @@ mod tests {
         }
         let eras: Vec<Option<&str>> = out.iter().map(|m| m.when.get("era").and_then(Value::as_str)).collect();
         assert_eq!(eras, [Some("child"), Some("adult"), None, None]);
+    }
+
+    #[test]
+    fn collectible_flags() {
+        let (mut out, mut rule) = (Vec::new(), SceneRules::default());
+        let at = |x: i64| json!([x, 0, 0]);
+        // Two heart pieces on one spot (the two frog songs) stay two markers.
+        let p = json!({
+            "TBox": [{"InstanceID": 11, "Trans": at(0)}],
+            "CollectSignAll": [{"InstanceID": 22, "Trans": at(10)}],
+            "CollectHeartAll": [
+                {"InstanceID": 1, "ActorHash": 101, "Type": 0, "Trans": at(20)},
+                {"InstanceID": 2, "ActorHash": 102, "Type": 1, "Trans": at(30)},
+                {"InstanceID": 3, "ActorHash": 0, "Type": 2, "GameDataHashName": "SunSong", "Trans": at(40)},
+                {"InstanceID": 4, "ActorHash": 0, "Type": 2, "GameDataHashName": "StormSong", "Trans": at(40)},
+            ],
+        });
+        field_markers("S", &p, &BTreeMap::new(), &[], &mut out, &mut rule);
+        let flags: Vec<&str> = out.iter().filter_map(|m| m.flag.as_deref()).collect();
+        assert_eq!(flags, ["b64:101", "gd:IsTreasureBoxOpen.102", "gd:SunSong", "gd:StormSong", "b64:22", "gd:IsTreasureBoxOpen.11"]);
+        assert_eq!(out.len(), 6);
+        assert_eq!(rule.flags.keys().collect::<Vec<_>>(), ["IsTreasureBoxOpen.102", "IsTreasureBoxOpen.11", "StormSong", "SunSong"]);
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod collector;
 pub mod geo;
 pub mod hub;
 pub mod longshot;
+pub mod longshot_save;
 pub mod pack;
 pub mod stellar_blade;
 pub mod waypoints;

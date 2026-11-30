@@ -31,8 +31,11 @@ It prints the LAN address and a QR code; open it on your phone (same Wi-Fi). Opt
 3. Run the server next to the game: `gameatlas --longshot /path/to/Longshot/game` (the game folder or the socket).
 
 The phone shows Link live with the right area, floor and age, every chest, Gold Skulltula, heart piece, exit and shop,
-a list per area and an overview of all areas. Heart pieces with a named save flag tick off by themselves; chests and
-Skulltulas are ticked by hand for now (saved on the server per save slot, so every phone and PC sees the same ticks).
+a list per area and an overview of all areas. Chests, Gold Skulltulas and heart pieces tick off by themselves: the
+current area's chests and most heart pieces at once, everything (all areas) at each save or autosave, read from the
+newest `progress.sav`, also while the game is closed. With `HOS_CONTROL_MEM=ro` in `longshot_env.txt` (optional; it lets
+local programs of your user read the game's memory) Skulltulas and the other heart pieces tick before the save too.
+You can still tick by hand (saved on the server per save slot, so every phone and PC sees the same ticks).
 
 ## Stellar Blade
 
