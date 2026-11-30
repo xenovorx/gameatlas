@@ -73,7 +73,25 @@ local function sample()
         num(rot.Yaw), num(loc.X), num(loc.Y), num(loc.Z))
 end
 
+-- Pack builders need the game's type map (.usmap). UE4SS dumps it on Ctrl+Numpad6, but that key
+-- often doesn't reach the game (Moonlight, Wine/Wayland). Creating this file next to
+-- SB-Win64-Shipping.exe does the same once; the mod deletes the file.
+local DUMP_FLAG = "gameatlas-dump-usmap.flag"
+local ticks = 0
+local function check_dump_flag()
+    ticks = ticks + 1
+    if ticks % 5 ~= 0 then return end
+    local f = io.open(DUMP_FLAG, "r")
+    if not f then return end
+    f:close()
+    os.remove(DUMP_FLAG)
+    print("[GameAtlasTelemetry] " .. DUMP_FLAG .. " found: dumping .usmap\n")
+    DumpUSMAP()
+end
+
 LoopAsync(INTERVAL_MS, function()
+    local ok, err = pcall(check_dump_flag)
+    if not ok then warn_once("usmap dump failed: " .. tostring(err)) end
     ExecuteInGameThread(function()
         local ok, frame = pcall(sample)
         if not ok then warn_once("sample failed: " .. tostring(frame)) return end

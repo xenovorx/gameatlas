@@ -28,6 +28,14 @@ gameatlas --telemetry-file ~/.local/share/gameatlas/telemetry/stellar-blade.json
 
 **Status:** tested in the game 2026-11-29 under Proton-CachyOS: live position and facing written 5×/s.
 
+## Type map for pack builders
+
+The game's data tables are cooked without field names ("unversioned"), so reading them needs a
+`.usmap` dumped from the running game. UE4SS does that on Ctrl + Numpad 6, but under Moonlight or
+Wine/Wayland the key often never arrives. With the mod running, create an empty
+`gameatlas-dump-usmap.flag` next to `SB-Win64-Shipping.exe`. Within a second the mod deletes it and
+UE4SS writes `ue4ss/Mappings.usmap`.
+
 ## Coordinates
 
 Unreal is Z-up and in centimetres. GameAtlas maps use `coords[0]`/`coords[2]` as the map plane and
