@@ -105,7 +105,8 @@ pub struct Translator {
     saved: BTreeSet<String>,
     /// Where that save is; kept across connections.
     pub save: SaveWatch,
-    /// Newest save slot, from `saves` (what Continue loads).
+    /// Newest save slot, from `saves` (what Continue loads). Shown as `context.save_slot` only: Longshot rotates
+    /// its autosaves through all six slots of one playthrough, so pins and hand ticks are kept per game.
     pub slot: Option<String>,
     /// Map name from the last `map` event or sample.
     pub map: Option<String>,
@@ -227,6 +228,9 @@ impl Translator {
         if let Some(s) = &self.state {
             context.insert("state".into(), json!(s));
         }
+        if let Some(s) = &self.slot {
+            context.insert("save_slot".into(), json!(s));
+        }
         if let Some(r) = room {
             context.insert("room".into(), json!(r));
         }
@@ -251,7 +255,7 @@ impl Translator {
             game_id: GAME_ID.into(),
             source: Source::ModBridge,
             ts_ms: now_ms(),
-            session: Session { profile_slot: self.slot.clone() },
+            session: Session::default(),
             location: pos.map(|coords| Location {
                 scene_id: scene_id.to_string(),
                 region_id: None,
@@ -372,7 +376,7 @@ fn republish(tr: &Translator, hub: &Hub, ts_ms: u64) {
         game_id: GAME_ID.into(),
         source: Source::SaveWatcher,
         ts_ms,
-        session: Session { profile_slot: tr.slot.clone() },
+        session: Session::default(),
         location: None,
         context: BTreeMap::new(),
         progress: Progress::default(),
@@ -675,7 +679,7 @@ mod tests {
         assert_eq!(resub["flags"], json!(["DungeonRoom", "HyruleField_Enemy_Scrub_Business_HeartPiece_01"]));
         rx.changed().await.unwrap();
         let f = rx.borrow_and_update().clone().unwrap();
-        assert_eq!(f.session.profile_slot.as_deref(), Some("02"));
+        assert_eq!((f.session.profile_slot.as_deref(), f.context["save_slot"].as_str()), (None, Some("02")));
         assert_eq!(f.location.unwrap().scene_id, "HyruleField");
         // Same scene, but the bridge dropped changes: subscribe again with the same flags.
         let mut g = sample();
@@ -720,7 +724,8 @@ mod tests {
         check_save(&mut tr, &hub);
         let f = hub.latest().unwrap();
         assert_eq!(f.progress.flags_set, ["b64:7", "gd:IsTreasureBoxOpen.1"]);
-        assert_eq!((f.source, f.session.profile_slot.as_deref()), (Source::SaveWatcher, Some("03")));
+        assert_eq!((f.source, f.session.profile_slot.as_deref()), (Source::SaveWatcher, None));
+        assert_eq!(tr.slot.as_deref(), Some("03"));
         assert!(f.location.is_none() && f.ts_ms <= now_ms());
         // A later live sample keeps the saved ticks.
         let f = tr.frame(&sample()).unwrap();

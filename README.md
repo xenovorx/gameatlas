@@ -35,7 +35,8 @@ a list per area and an overview of all areas. Chests, Gold Skulltulas and heart 
 current area's chests and most heart pieces at once, everything (all areas) at each save or autosave, read from the
 newest `progress.sav`, also while the game is closed. With `HOS_CONTROL_MEM=ro` in `longshot_env.txt` (optional; it lets
 local programs of your user read the game's memory) Skulltulas and the other heart pieces tick before the save too.
-You can still tick by hand (saved on the server per save slot, so every phone and PC sees the same ticks).
+You can still tick by hand (saved on the server, so every phone and PC sees the same ticks). Longshot rotates its
+autosaves through all six slots of one playthrough, so its pins and hand ticks are kept per game, not per slot.
 
 ## Stellar Blade
 
@@ -61,8 +62,8 @@ Long-press the map (right-click on a computer), or tap 📍 and then the map, to
 **Save pin** or **Go here**. **Go here** on a pin, a dropped point or any marker's popup sets the waypoint: a ring
 on the map, a dashed line from the player, and a chip with the distance and direction (tap it to show the waypoint,
 ✕ to clear it). Pins, the waypoint and hand ticks are saved per game and **save slot** in
-`<state-dir>/<game>/<slot>/waypoints.json` (default `~/.local/share/gameatlas/state`); when the game reports another
-slot the map switches to that slot's file. Two devices can edit at once: each write carries the `rev` it was based on,
+`<state-dir>/<game>/<slot>/waypoints.json` (default `~/.local/share/gameatlas/state`; `default` for a game that
+reports no slot, such as Longshot); when the game reports another slot the map switches to that slot's file. Two devices can edit at once: each write carries the `rev` it was based on,
 and a stale one is refused (409) with the current state, redone on it and sent again.
 
 ## Layout
