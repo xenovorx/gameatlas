@@ -2,7 +2,7 @@
 //!
 //! - [`MockCollector`]: walks a fake player around a pack's scenes (`--mock`).
 //! - [`FileWatcherCollector`]: reads a `telemetry.json` that a mod or script rewrites.
-//!   (Live bridges such as Longshot's `HOS_CONTROL` come in Phase 2.)
+//! - [`crate::longshot::LongshotCollector`]: Longshot's live control bridge (`HOS_CONTROL`).
 
 use crate::{Hub, geo, now_ms};
 use anyhow::{Context, Result};

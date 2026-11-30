@@ -4,7 +4,8 @@ A local-first live companion map for PC games, ports and recompilations. One Rus
 mobile-friendly map to any browser on your network: the player's position and heading, the right
 floor and era, collectibles ticked off as you get them, and your own pins.
 
-Status: **v0.1 scaffold** (mock player, telemetry-file collector, demo pack). Game packs come next.
+Status: **v0.1**: mock player, telemetry-file collector, demo pack, and a live **Longshot** (Ocarina of Time) collector
+with a pack built from your own game files.
 
 ## Run
 
@@ -18,6 +19,21 @@ It prints the LAN address and a QR code; open it on your phone (same Wi-Fi). Opt
 `--port` (default 8791), `--bind` (default 0.0.0.0; `127.0.0.1` keeps it on this PC),
 `--packs-dir`, `--pack-path`, `--pack <id>`, `--state-dir`, `--no-qr`.
 
+## Longshot (Ocarina of Time recompilation)
+
+1. Turn on Longshot's control bridge: add the line `HOS_CONTROL=longshot.sock` to `longshot_env.txt` in the game folder.
+2. Build the map pack from your own copy of the game (maps, markers and icons are read from its `romfs`; nothing
+   from the game is in this repo):
+   ```sh
+   cargo run --release -p gameatlas-pack-oot-longshot -- build \
+     --romfs /path/to/Longshot/game/romfs --out ~/.local/share/gameatlas/packs/oot-longshot
+   ```
+3. Run the server next to the game: `gameatlas --longshot /path/to/Longshot/game` (the game folder or the socket).
+
+The phone shows Link live with the right area, floor and age, every chest, Gold Skulltula, heart piece, exit and shop,
+a list per area and an overview of all areas. Heart pieces with a named save flag tick off by themselves; chests and
+Skulltulas are ticked by hand for now (saved in the browser, per save slot).
+
 ## Layout
 
 | Path | What |
@@ -26,6 +42,7 @@ It prints the LAN address and a QR code; open it on your phone (same Wi-Fi). Opt
 | `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file), pack loader, waypoint store |
 | `crates/gameatlas-server` | `axum` HTTP + WebSocket server and the `gameatlas` binary; embeds `web/` |
 | `web/` | Plain HTML/CSS/JS + Leaflet 1.9.4 (`CRS.Simple`), no build step |
+| `crates/gameatlas-pack-oot-longshot` | Builds the Longshot pack from the player's romfs (zstd + dictionaries, SARC, BYML, Switch 2 BNTX/ASTC) |
 | `packs/demo` | A small pack drawn for this repo (no game assets) |
 
 ## API

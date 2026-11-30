@@ -18,24 +18,42 @@
   <header id="top">
     <div class="row">
       <span id="status" class="dot off" title="Not connected"></span>
-      <div class="titles">
+      <button id="scene-btn" class="titles" type="button" title="All zones">
         <div id="scene-name">GameAtlas</div>
         <div id="sub" class="muted">Connecting…</div>
-      </div>
+      </button>
+      <button id="back-to-link" class="chip" type="button" hidden>◀ Link</button>
       <button id="follow" class="chip on" type="button" aria-pressed="true" title="Keep the player in view">Follow</button>
     </div>
     <div class="row chips" id="era-chips" hidden></div>
     <div class="row chips" id="floor-chips" hidden></div>
   </header>
 
-  <footer id="bottom">
-    <div class="row chips" id="category-pills"></div>
-    <div class="row">
-      <label class="toggle"><input type="checkbox" id="spoiler-free"> Spoiler-free</label>
-      <label class="toggle"><input type="checkbox" id="hide-done"> Hide collected</label>
-      <span id="progress" class="muted"></span>
+  <footer id="sheet">
+    <div id="sheet-head">
+      <div class="grab"></div>
+      <div class="row">
+        <span id="progress"></span>
+        <button id="zones-btn" class="chip" type="button">All zones</button>
+      </div>
+    </div>
+    <div id="sheet-body">
+      <div class="row chips" id="category-pills"></div>
+      <div class="row">
+        <label class="toggle"><input type="checkbox" id="spoiler-free"> Spoiler-free</label>
+        <label class="toggle"><input type="checkbox" id="hide-done"> Hide found</label>
+      </div>
+      <div id="item-list"></div>
     </div>
   </footer>
+
+  <section id="zones" hidden aria-label="All zones">
+    <div class="zones-head row">
+      <div class="titles"><div class="zones-title">All zones</div><div id="zones-sub" class="muted"></div></div>
+      <button id="zones-close" class="chip" type="button">Close</button>
+    </div>
+    <div id="zones-list"></div>
+  </section>
 
   <script src="vendor/leaflet/leaflet.js"></script>
   <script src="app.js"></script>

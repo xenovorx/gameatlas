@@ -164,6 +164,12 @@ pub struct CategoryDef {
     pub name: String,
     #[serde(default)]
     pub color: Option<String>,
+    /// Picture for this category's markers, relative to the pack folder (drawn instead of a coloured dot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Picture for a collected marker (default: `icon`, dimmed with a tick).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_done: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,6 +220,12 @@ pub struct MarkerDef {
     pub note: Option<String>,
     #[serde(default)]
     pub when: BTreeMap<String, serde_json::Value>,
+    /// Picture for this marker, overriding its category's (e.g. a shop's own icon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Turn the picture this many degrees clockwise (e.g. an exit arrow pointing out of the area).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_rotate: Option<f64>,
 }
 
 /// What `/api/pack` returns: the manifest plus its markers.

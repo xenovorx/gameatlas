@@ -14,12 +14,17 @@ const ui = {
   waypoints: null,       // WaypointState
   sceneId: null,         // scene shown
   layerId: null,         // layer shown
+  browse: null,          // scene picked in the zones list (null = follow the player's scene)
   floorPick: null,       // null = auto, else floor_id ("" = no floor)
   eraPick: null,         // null = auto, else era string
   follow: true,
+  selected: null,        // marker id picked in the list
   spoilerFree: store.get("spoilerFree", false),
   hideDone: store.get("hideDone", false),
   hiddenCats: new Set(store.get("hiddenCats", [])),
+  sheetOpen: store.get("sheetOpen", true),
+  manual: new Set(),     // marker ids the player ticked by hand (per game and save slot)
+  manualKey: null,
   lastFrameAt: 0,
 };
 
@@ -32,6 +37,7 @@ L.control.zoom({ position: "bottomright" }).addTo(map);
 let imageLayer = null;
 const markerLayer = L.layerGroup().addTo(map);
 const pinLayer = L.layerGroup().addTo(map);
+const leafletMarkers = new Map(); // marker id -> L.Marker
 
 function northSign() { return ui.pack && ui.pack.manifest.north === "+z" ? 1 : -1; }
 /** World [x, y, z] (or [x, z]) to a Leaflet LatLng: lng = x, lat = ±z (map-up is north). */
@@ -39,6 +45,10 @@ function toLatLng(x, z) { return L.latLng(northSign() * z, x); }
 function layerBounds(layer) {
   const [[x0, z0], [x1, z1]] = layer.world_bounds;
   return L.latLngBounds(toLatLng(x0, z0), toLatLng(x1, z1));
+}
+/** URL of a file inside the active pack. */
+function assetUrl(rel) {
+  return `api/packs/${encodeURIComponent(ui.pack.manifest.id)}/assets/${rel.split("/").map(encodeURIComponent).join("/")}`;
 }
 
 const playerIcon = L.divIcon({
@@ -65,6 +75,59 @@ function whenMatches(when, ctx) {
 function scene(id) { return ui.pack && ui.pack.manifest.scenes.find((s) => s.id === id); }
 function category(id) { return (ui.pack.manifest.categories || []).find((c) => c.id === id) || { id, name: id, color: "#999" }; }
 function floorKey(f) { return f == null ? "" : f; }
+function playerScene() { const l = ui.frame && ui.frame.location; return l ? l.scene_id : null; }
+
+const isPlace = (m) => m.category === "place" || m.category === "exit";
+/** Collectibles count toward "found"; places and exits don't. */
+const isCollectible = (m) => !isPlace(m);
+function gameDone(m) {
+  const flags = (ui.frame && ui.frame.progress && ui.frame.progress.flags_set) || [];
+  return !!m.flag && flags.includes(m.flag);
+}
+function isDone(m) { return gameDone(m) || ui.manual.has(m.id); }
+
+/** The picture for a marker (its own, else its category's), or null for a dot. Found ones are greyed by CSS. */
+function iconOf(m) {
+  return m.icon || category(m.category).icon || null;
+}
+/** A small element showing the marker's icon (or a coloured dot), for the map, the list and the pills. */
+function iconEl(m, done, size) {
+  const src = iconOf(m);
+  const cat = category(m.category);
+  const el = document.createElement("div");
+  el.className = "ic" + (done ? " done" : "") + (src ? "" : " dot") + (isPlace(m) ? " place" : "");
+  el.style.width = el.style.height = size + "px";
+  if (src) {
+    const img = document.createElement("img");
+    img.src = assetUrl(src);
+    img.alt = "";
+    if (m.icon_rotate) img.style.transform = `rotate(${m.icon_rotate}deg)`;
+    el.append(img);
+  } else {
+    el.style.background = cat.color || "#999";
+  }
+  return el;
+}
+
+/** Hand ticks belong to one game and save slot. */
+function syncManual() {
+  const game = ui.pack ? ui.pack.manifest.game_id : "none";
+  const slot = (ui.frame && ui.frame.session && ui.frame.session.profile_slot) || "default";
+  const key = `manual.${game}.${slot}`;
+  if (key !== ui.manualKey) {
+    ui.manualKey = key;
+    ui.manual = new Set(store.get(key, []));
+    markerKey = "";
+    listKey = "";
+  }
+}
+function toggleManual(id) {
+  if (ui.manual.has(id)) ui.manual.delete(id); else ui.manual.add(id);
+  store.set(ui.manualKey, [...ui.manual]);
+  markerKey = "";
+  listKey = "";
+  render();
+}
 
 /** The layer to draw for a scene, given the frame (era, floor, height) and the user's picks. */
 function pickLayer(sc, frame, ignorePick) {
@@ -88,39 +151,57 @@ function pickLayer(sc, frame, ignorePick) {
   return layers[0];
 }
 
+/** Markers of a scene the filters let through (era, category, spoilers), on any floor. */
+function sceneMarkers(sc, ctx) {
+  return ui.pack.markers.filter((m) =>
+    m.scene_id === sc.id && whenMatches(m.when, ctx) && !ui.hiddenCats.has(m.category) && !(ui.spoilerFree && m.spoiler));
+}
+
 // ---------------------------------------------------------------- rendering
 function render(force) {
   if (!ui.pack) return;
+  syncManual();
   const frame = ui.frame;
   const loc = frame && frame.location;
-  const sceneId = (loc && scene(loc.scene_id) ? loc.scene_id : null) || ui.sceneId || (ui.pack.manifest.scenes[0] || {}).id;
+  const live = loc && scene(loc.scene_id) ? loc.scene_id : null;
+  const sceneId = ui.browse || live || ui.sceneId || (ui.pack.manifest.scenes[0] || {}).id;
   const sc = scene(sceneId);
+  $("back-to-link").hidden = !(ui.browse && live && ui.browse !== live);
   if (!sc || !sc.layers.length) {
     $("scene-name").textContent = loc ? loc.scene_id : ui.pack.manifest.name;
     $("sub").textContent = loc ? "No map for this area in the pack" : "Waiting for the game…";
     return;
   }
   const sceneChanged = sceneId !== ui.sceneId;
-  if (sceneChanged) { ui.sceneId = sceneId; ui.floorPick = null; }
+  if (sceneChanged) { ui.sceneId = sceneId; ui.floorPick = null; ui.selected = null; listKey = ""; }
   const layer = pickLayer(sc, frame);
   const layerChanged = layer.id !== ui.layerId;
 
   if (layerChanged || force) {
     const bounds = layerBounds(layer);
-    const url = `api/packs/${encodeURIComponent(ui.pack.manifest.id)}/assets/${layer.image.split("/").map(encodeURIComponent).join("/")}`;
     if (imageLayer) map.removeLayer(imageLayer);
-    imageLayer = L.imageOverlay(url, bounds).addTo(map);
+    imageLayer = L.imageOverlay(assetUrl(layer.image), bounds).addTo(map);
     imageLayer.bringToBack();
     map.setMaxBounds(bounds.pad(0.5));
-    if (sceneChanged || !ui.layerId || force) map.fitBounds(bounds, { animate: false });
+    if (sceneChanged || !ui.layerId || force) {
+      map.fitBounds(bounds, { animate: false });
+      // Game pictures have wide empty margins: start one step closer.
+      map.setZoom(map.getZoom() + 1, { animate: false });
+    }
     ui.layerId = layer.id;
   }
-  const chipsKey = [sc.id, layer.id, ui.eraPick, ui.floorPick].join("|");
+  const chipsKey = [sc.id, layer.id, ui.eraPick, ui.floorPick, doneSignature(sc)].join("|");
   if (chipsKey !== lastChipsKey || force) { lastChipsKey = chipsKey; renderChips(sc, layer); }
   renderMarkers(sc, layer);
   renderPins(sc, layer);
   renderPlayer(sc, layer);
   renderHeader(sc, layer);
+  renderList(sc, layer);
+}
+
+/** Changes whenever something in the scene is found or the filters change, so counts redraw. */
+function doneSignature(sc) {
+  return ui.pack.markers.filter((m) => m.scene_id === sc.id && isDone(m)).length + ":" + ui.hiddenCats.size + ":" + ui.spoilerFree;
 }
 
 let lastChipsKey = "";
@@ -130,9 +211,13 @@ function renderHeader(sc, layer) {
   const parts = [];
   if (f) {
     if (f.context && f.context.era) parts.push(f.context.era);
+    if (f.context && f.context.hearts) parts.push("♥ " + f.context.hearts);
     const c = f.progress && f.progress.counters;
     if (c) for (const [k, v] of Object.entries(c)) if (k !== "seconds") parts.push(`${k} ${v}`);
-    if (f.location && f.location.scene_id !== sc.id) parts.push(`player in ${f.location.scene_id}`);
+    if (f.location && f.location.scene_id !== sc.id) {
+      const ps = scene(f.location.scene_id);
+      parts.push(`Link is in ${ps ? ps.name : f.location.scene_id}`);
+    }
   } else parts.push("Waiting for the game…");
   $("sub").textContent = parts.join(" · ");
 }
@@ -156,9 +241,11 @@ function renderChips(sc, layer) {
     eraBox.append(chip("Auto era", ui.eraPick === null, () => { ui.eraPick = null; render(); }));
     for (const e of eras) eraBox.append(chip(e, ui.eraPick === e, () => { ui.eraPick = e; render(); }));
   }
-  // Floor chips: the floors of the layers that match the era.
+  // Floor chips: the floors of the layers that match the era, with what's left on each.
   const ctx = contextOf(ui.frame);
   const floors = [...new Map(sc.layers.filter((l) => whenMatches(l.when, ctx)).map((l) => [floorKey(l.floor_id), l])).values()];
+  const left = new Map();
+  for (const m of sceneMarkers(sc, ctx)) if (isCollectible(m) && !isDone(m)) left.set(floorKey(m.floor_id), (left.get(floorKey(m.floor_id)) || 0) + 1);
   const floorBox = $("floor-chips");
   floorBox.replaceChildren();
   floorBox.hidden = floors.length < 2;
@@ -166,7 +253,8 @@ function renderChips(sc, layer) {
     floorBox.append(chip("Auto floor", ui.floorPick === null, () => { ui.floorPick = null; render(); }));
     for (const l of floors) {
       const key = floorKey(l.floor_id);
-      floorBox.append(chip(l.name || key || "Floor", ui.floorPick === key, () => { ui.floorPick = key; render(); }));
+      const n = left.get(key) || 0;
+      floorBox.append(chip((l.name || key || "Floor") + (n ? ` · ${n}` : ""), ui.floorPick === key, () => { ui.floorPick = key; render(); }));
     }
     // Show which floor auto picked.
     if (ui.floorPick === null) {
@@ -185,41 +273,241 @@ function markerVisible(m, sc, layer, ctx) {
   return true;
 }
 
+function popupFor(m) {
+  const cat = category(m.category);
+  const popup = document.createElement("div");
+  const title = document.createElement("strong");
+  title.textContent = m.name;
+  const sub = document.createElement("div");
+  sub.className = "cat";
+  sub.textContent = cat.name + (gameDone(m) ? " · found (from the game)" : ui.manual.has(m.id) ? " · marked found" : "");
+  popup.append(title, sub);
+  if (m.note && !ui.spoilerFree) {
+    const note = document.createElement("div");
+    note.textContent = m.note;
+    popup.append(note);
+  }
+  if (isCollectible(m) && !gameDone(m)) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "popup-btn";
+    b.textContent = ui.manual.has(m.id) ? "Not found yet" : "Mark found";
+    b.addEventListener("click", () => { map.closePopup(); toggleManual(m.id); });
+    popup.append(b);
+  }
+  return popup;
+}
+
+const ICON_SIZE = { exit: 28, place: 32 };
 let markerKey = "";
 function renderMarkers(sc, layer) {
-  const done = new Set((ui.frame && ui.frame.progress && ui.frame.progress.flags_set) || []);
   const ctx = contextOf(ui.frame);
-  const shown = ui.pack.markers.filter((m) => markerVisible(m, sc, layer, ctx) && !(ui.hideDone && m.flag && done.has(m.flag)));
-  const key = layer.id + "|" + shown.map((m) => m.id + (m.flag && done.has(m.flag) ? "+" : "")).join(",");
-  // Progress over this scene's flagged markers (spoilers included in the count only when shown).
-  const flagged = ui.pack.markers.filter((m) => m.scene_id === sc.id && m.flag && !(ui.spoilerFree && m.spoiler));
-  const got = flagged.filter((m) => done.has(m.flag)).length;
-  $("progress").textContent = flagged.length ? `${got}/${flagged.length} collected here` : "";
+  const shown = ui.pack.markers.filter((m) => markerVisible(m, sc, layer, ctx) && !(ui.hideDone && isDone(m)));
+  const key = layer.id + "|" + shown.map((m) => m.id + (isDone(m) ? "+" : "")).join(",") + "|" + ui.selected;
   if (key === markerKey) return;
   markerKey = key;
   markerLayer.clearLayers();
+  leafletMarkers.clear();
   for (const m of shown) {
-    const cat = category(m.category);
-    const el = document.createElement("div");
-    el.className = "mk" + (m.flag && done.has(m.flag) ? " done" : "") + (m.flag ? "" : " place");
-    el.style.background = cat.color || "#999";
-    const icon = L.divIcon({ className: "", html: el.outerHTML, iconSize: [18, 18], iconAnchor: [9, 9] });
-    const popup = document.createElement("div");
-    const title = document.createElement("strong");
-    title.textContent = m.name;
-    const sub = document.createElement("div");
-    sub.className = "cat";
-    sub.textContent = cat.name + (m.flag && done.has(m.flag) ? " · collected" : "");
-    popup.append(title, sub);
-    if (m.note && !ui.spoilerFree) {
-      const note = document.createElement("div");
-      note.textContent = m.note;
-      popup.append(note);
-    }
-    L.marker(toLatLng(m.coords[0], m.coords[2]), { icon, title: m.name }).bindPopup(popup).addTo(markerLayer);
+    const done = isDone(m);
+    const size = ICON_SIZE[m.category] || 38;
+    const el = iconEl(m, done, size);
+    if (m.id === ui.selected) el.classList.add("sel");
+    const icon = L.divIcon({ className: "", html: el.outerHTML, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+    const z = m.id === ui.selected ? 500 : isPlace(m) ? 0 : done ? 50 : 100;
+    const lm = L.marker(toLatLng(m.coords[0], m.coords[2]), { icon, title: m.name, zIndexOffset: z })
+      .bindPopup(() => popupFor(m))
+      .addTo(markerLayer);
+    leafletMarkers.set(m.id, lm);
   }
 }
 
+// ---------------------------------------------------------------- bottom list
+let listKey = "";
+function renderList(sc, layer) {
+  const ctx = contextOf(ui.frame);
+  const all = sceneMarkers(sc, ctx);
+  const items = all.filter(isCollectible);
+  const found = items.filter(isDone).length;
+  const prog = $("progress");
+  prog.replaceChildren();
+  const b = document.createElement("b");
+  b.textContent = items.length ? `${items.length - found} left` : "Nothing to collect";
+  prog.append(b, document.createTextNode(items.length ? ` · ${found} of ${items.length} found in ${sc.name}` : ` in ${sc.name}`));
+
+  const key = [sc.id, layer.id, ui.selected, ui.hideDone, ui.spoilerFree, all.map((m) => m.id + (isDone(m) ? "+" : "")).join(",")].join("|");
+  if (key === listKey) return;
+  listKey = key;
+  const box = $("item-list");
+  box.replaceChildren();
+  const floors = [...new Set(sc.layers.filter((l) => whenMatches(l.when, ctx)).map((l) => floorKey(l.floor_id)))];
+  const catOrder = (ui.pack.manifest.categories || []).map((c) => c.id);
+  const sortItems = (list) => list.sort((a, c) => (isDone(a) - isDone(c)) || (catOrder.indexOf(a.category) - catOrder.indexOf(c.category)) || a.name.localeCompare(c.name));
+  const group = (title, list) => {
+    list = list.filter((m) => !(ui.hideDone && isDone(m)));
+    if (!list.length) return;
+    const t = document.createElement("div");
+    t.className = "group-title";
+    t.textContent = title;
+    box.append(t);
+    for (const m of sortItems(list)) box.append(itemRow(m));
+  };
+  if (floors.length > 1) {
+    const names = new Map(sc.layers.map((l) => [floorKey(l.floor_id), l.name || l.floor_id]));
+    for (const f of floors) {
+      const shown = floorKey(layer.floor_id) === f ? " (shown)" : "";
+      group(`Floor ${names.get(f) || f}${shown}`, items.filter((m) => floorKey(m.floor_id) === f));
+    }
+    group("Other", items.filter((m) => !floors.includes(floorKey(m.floor_id))));
+  } else {
+    group("On this map", items);
+  }
+  group("Exits and places", all.filter(isPlace));
+  if (!box.children.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = ui.hideDone && items.length ? "Everything here is found." : "Nothing listed for this area.";
+    box.append(e);
+  }
+}
+
+/** "north-west", "centre"…: where a marker sits on its floor's picture, to tell same-named rows apart. */
+function whereOnMap(m) {
+  const sc = scene(m.scene_id);
+  const l = sc && (sc.layers.find((x) => floorKey(x.floor_id) === floorKey(m.floor_id)) || sc.layers[0]);
+  if (!l) return "";
+  const [[x0, z0], [x1, z1]] = l.world_bounds;
+  const fx = (m.coords[0] - x0) / (x1 - x0);
+  let fz = (m.coords[2] - z0) / (z1 - z0);
+  if (ui.pack.manifest.north === "+z") fz = 1 - fz;
+  const ns = fz < 0.4 ? "north" : fz > 0.6 ? "south" : "";
+  const ew = fx < 0.4 ? "west" : fx > 0.6 ? "east" : "";
+  return ns && ew ? `${ns}-${ew}` : ns || ew || "centre";
+}
+
+function itemRow(m) {
+  const row = document.createElement("button");
+  row.type = "button";
+  row.className = "item" + (isDone(m) ? " done" : "") + (ui.selected === m.id ? " sel" : "");
+  const what = document.createElement("span");
+  what.className = "what";
+  what.textContent = m.name;
+  const s = document.createElement("small");
+  s.textContent = [whereOnMap(m), m.note && !ui.spoilerFree ? m.note : ""].filter(Boolean).join(" · ");
+  what.append(s);
+  row.append(iconEl(m, isDone(m), 32), what);
+  if (gameDone(m)) {
+    const state = document.createElement("span");
+    state.className = "state";
+    state.textContent = "✓ found";
+    row.append(state);
+  } else if (isCollectible(m)) {
+    // Tick it here without opening the map popup.
+    const tick = document.createElement("span");
+    tick.className = "tick" + (ui.manual.has(m.id) ? " on" : "");
+    tick.setAttribute("role", "button");
+    tick.title = ui.manual.has(m.id) ? "Not found yet" : "Mark found";
+    tick.textContent = "✓";
+    tick.addEventListener("click", (e) => { e.stopPropagation(); toggleManual(m.id); });
+    row.append(tick);
+  }
+  row.addEventListener("click", () => showMarker(m));
+  return row;
+}
+
+/** Jump to a marker: its floor, centred, popup open. */
+function showMarker(m) {
+  ui.selected = m.id;
+  ui.follow = false;
+  $("follow").classList.remove("on");
+  $("follow").setAttribute("aria-pressed", "false");
+  if (m.floor_id != null) ui.floorPick = m.floor_id;
+  render();
+  // Centre the marker in the part of the map the bottom list leaves visible.
+  const zoom = Math.max(map.getZoom(), 1);
+  const below = ui.sheetOpen ? $("sheet").offsetHeight : 0;
+  const pt = map.project(toLatLng(m.coords[0], m.coords[2]), zoom).add([0, below / 2]);
+  map.setView(map.unproject(pt, zoom), zoom, { animate: true });
+  const lm = leafletMarkers.get(m.id);
+  if (lm) lm.openPopup();
+}
+
+// ---------------------------------------------------------------- zones panel
+function openZones() {
+  renderZones();
+  $("zones").hidden = false;
+  history.pushState({ zones: true }, "");
+}
+function closeZones(fromHistory) {
+  if ($("zones").hidden) return;
+  $("zones").hidden = true;
+  if (!fromHistory && history.state && history.state.zones) history.back();
+}
+window.addEventListener("popstate", () => closeZones(true));
+
+function renderZones() {
+  const box = $("zones-list");
+  box.replaceChildren();
+  const ctx = {}; // every era: a zone lists what both ages can find
+  const here = playerScene();
+  let totalLeft = 0, total = 0;
+  const groups = [["Overworld", []], ["Dungeons", []]];
+  for (const sc of ui.pack.manifest.scenes) {
+    if (!sc.layers.length) continue;
+    groups[sc.layers.some((l) => l.floor_id != null) ? 1 : 0][1].push(sc);
+  }
+  const cats = (ui.pack.manifest.categories || []).filter((c) => !isPlace({ category: c.id }));
+  for (const [title, list] of groups) {
+    if (!list.length) continue;
+    const t = document.createElement("div");
+    t.className = "group-title";
+    t.textContent = title;
+    box.append(t);
+    for (const sc of list) {
+      const items = sceneMarkers(sc, ctx).filter(isCollectible);
+      const left = items.filter((m) => !isDone(m));
+      totalLeft += left.length;
+      total += items.length;
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "zone" + (sc.id === here ? " here" : "");
+      const what = document.createElement("span");
+      what.className = "what";
+      what.textContent = sc.name;
+      const counts = document.createElement("span");
+      counts.className = "counts";
+      if (sc.id === here) counts.append(document.createTextNode("Link is here "));
+      for (const c of cats) {
+        const all = items.filter((m) => m.category === c.id);
+        if (!all.length) continue;
+        const n = document.createElement("span");
+        n.className = "count";
+        n.append(iconEl({ category: c.id }, false, 18), document.createTextNode(`${all.filter(isDone).length}/${all.length}`));
+        counts.append(n);
+      }
+      if (!items.length) counts.append(document.createTextNode("nothing to collect"));
+      what.append(counts);
+      const badge = document.createElement("span");
+      badge.className = "left " + (left.length ? "some" : items.length ? "none" : "");
+      badge.textContent = left.length ? `${left.length} left` : items.length ? "✓ all" : "–";
+      row.append(what, badge);
+      row.addEventListener("click", () => {
+        closeZones();
+        if (sc.id === here) { setFollow(true); return; }
+        ui.browse = sc.id;
+        ui.floorPick = null;
+        ui.eraPick = null;
+        ui.follow = false;
+        $("follow").classList.remove("on");
+        render(true);
+      });
+      box.append(row);
+    }
+  }
+  $("zones-sub").textContent = `${totalLeft} left of ${total} · found = from the game, or marked by you`;
+}
+
+// ---------------------------------------------------------------- pins (waypoints)
 const pinGlyph = { star: "★", chest: "▣", skull: "☠", heart: "♥" };
 let pinKey = "";
 function renderPins(sc, layer) {
@@ -267,13 +555,23 @@ function setFollow(on) {
   ui.follow = on;
   $("follow").classList.toggle("on", on);
   $("follow").setAttribute("aria-pressed", String(on));
-  if (on) render();
+  if (on) {
+    // Following goes back to the player's own scene and floor.
+    ui.browse = null;
+    ui.floorPick = null;
+    ui.selected = null;
+    render();
+  }
 }
 $("follow").addEventListener("click", () => setFollow(!ui.follow));
+$("back-to-link").addEventListener("click", () => setFollow(true));
+$("scene-btn").addEventListener("click", openZones);
+$("zones-btn").addEventListener("click", openZones);
+$("zones-close").addEventListener("click", () => closeZones());
 $("spoiler-free").checked = ui.spoilerFree;
-$("spoiler-free").addEventListener("change", (e) => { ui.spoilerFree = e.target.checked; store.set("spoilerFree", ui.spoilerFree); markerKey = ""; render(); });
+$("spoiler-free").addEventListener("change", (e) => { ui.spoilerFree = e.target.checked; store.set("spoilerFree", ui.spoilerFree); markerKey = ""; listKey = ""; render(); });
 $("hide-done").checked = ui.hideDone;
-$("hide-done").addEventListener("change", (e) => { ui.hideDone = e.target.checked; store.set("hideDone", ui.hideDone); markerKey = ""; render(); });
+$("hide-done").addEventListener("change", (e) => { ui.hideDone = e.target.checked; store.set("hideDone", ui.hideDone); markerKey = ""; listKey = ""; render(); });
 
 function renderCategoryPills() {
   const box = $("category-pills");
@@ -283,16 +581,36 @@ function renderCategoryPills() {
       if (ui.hiddenCats.has(c.id)) ui.hiddenCats.delete(c.id); else ui.hiddenCats.add(c.id);
       store.set("hiddenCats", [...ui.hiddenCats]);
       markerKey = "";
+      listKey = "";
       renderCategoryPills();
       render();
     }, ui.hiddenCats.has(c.id) ? "off-cat" : "");
-    const sw = document.createElement("span");
-    sw.className = "swatch";
-    sw.style.background = c.color || "#999";
-    b.append(sw, document.createTextNode(c.name));
+    b.append(iconEl({ category: c.id }, false, 20), document.createTextNode(c.name));
     box.append(b);
   }
 }
+
+// The bottom sheet: swipe (or tap the handle) down to hide the list, up to show it.
+function setSheet(open) {
+  ui.sheetOpen = open;
+  store.set("sheetOpen", open);
+  $("sheet").classList.toggle("min", !open);
+}
+(function sheetGestures() {
+  const head = $("sheet-head");
+  let y0 = null;
+  head.addEventListener("pointerdown", (e) => { if (e.target.closest("button")) return; y0 = e.clientY; head.setPointerCapture(e.pointerId); });
+  head.addEventListener("pointerup", (e) => {
+    if (y0 === null) return;
+    const dy = e.clientY - y0;
+    y0 = null;
+    if (dy > 25) setSheet(false); else if (dy < -25) setSheet(true); else setSheet(!ui.sheetOpen);
+  });
+  head.addEventListener("pointercancel", () => { y0 = null; });
+  setSheet(ui.sheetOpen);
+  // Keep the zoom buttons above the sheet.
+  new ResizeObserver(() => document.documentElement.style.setProperty("--sheet-h", $("sheet").offsetHeight + "px")).observe($("sheet"));
+})();
 
 // ---------------------------------------------------------------- live connection
 function setStatus(state, title) {
@@ -335,6 +653,7 @@ async function start() {
     ui.frame = st.frame;
     ui.waypoints = st.waypoints;
     render(true);
+    if (location.hash === "#zones") openZones();
   } catch (e) {
     $("scene-name").textContent = "GameAtlas";
     $("sub").textContent = "No map pack loaded: " + e.message;

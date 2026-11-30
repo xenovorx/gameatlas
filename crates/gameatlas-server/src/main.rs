@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use gameatlas_core::{
-    FileWatcherCollector, Hub, MockCollector, WaypointStore, discover_packs, load_pack, spawn_collector,
+    FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, WaypointStore, discover_packs, load_pack,
+    longshot, spawn_collector,
 };
 use gameatlas_server::{AppState, router};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -34,6 +35,11 @@ struct Args {
     /// Follow a telemetry JSON file that a mod or script rewrites.
     #[arg(long, conflicts_with = "mock")]
     telemetry_file: Option<PathBuf>,
+    /// Follow Longshot (Ocarina of Time) live through its control bridge. Give the game folder or the socket
+    /// (default: ./longshot.sock, or the pipe \\.\pipe\longshot.sock on Windows). Needs `HOS_CONTROL=longshot.sock`
+    /// in the game folder's longshot_env.txt.
+    #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["mock", "telemetry_file"])]
+    longshot: Option<PathBuf>,
     /// Where waypoints are saved (default: the user data folder's `state`).
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -107,7 +113,11 @@ async fn main() -> Result<()> {
             Vec::new()
         }
     };
-    let want = args.pack.clone().or_else(|| args.mock.then(|| "demo".to_string()));
+    let want = args
+        .pack
+        .clone()
+        .or_else(|| args.mock.then(|| "demo".to_string()))
+        .or_else(|| args.longshot.is_some().then(|| longshot::GAME_ID.to_string()));
     let active = match &want {
         Some(id) => match packs.iter().position(|p| p.id() == id) {
             Some(i) => Some(i),
@@ -133,8 +143,20 @@ async fn main() -> Result<()> {
         spawn_collector(MockCollector::new(packs[i].bundle.clone()), hub.clone());
     } else if let Some(path) = &args.telemetry_file {
         spawn_collector(FileWatcherCollector::new(path), hub.clone());
+    } else if let Some(arg) = &args.longshot {
+        let socket = longshot::socket_path((!arg.as_os_str().is_empty()).then_some(arg.as_path()));
+        let pack = active.map(|i| &packs[i]).filter(|p| p.bundle.manifest.game_id == longshot::GAME_ID);
+        if pack.is_none() {
+            tracing::warn!("no {} pack: the map stays empty (build one with gameatlas-pack-oot-longshot)", longshot::GAME_ID);
+        }
+        let rules = match pack {
+            Some(p) => LongshotRules::load(&p.dir)?.unwrap_or_default(),
+            None => LongshotRules::default(),
+        };
+        let north = pack.map(|p| p.bundle.manifest.north).unwrap_or_default();
+        spawn_collector(LongshotCollector::new(socket, rules, north), hub.clone());
     } else {
-        tracing::info!("no collector: pass --mock or --telemetry-file <path>");
+        tracing::info!("no collector: pass --mock, --longshot or --telemetry-file <path>");
     }
 
     let state = AppState { hub, packs: Arc::new(packs), active, store: Some(store) };

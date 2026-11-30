@@ -3,11 +3,13 @@
 pub mod collector;
 pub mod geo;
 pub mod hub;
+pub mod longshot;
 pub mod pack;
 pub mod waypoints;
 
 pub use collector::{Collector, FileWatcherCollector, MockCollector, spawn_collector};
 pub use hub::Hub;
+pub use longshot::{LongshotCollector, LongshotRules};
 pub use pack::{Pack, discover_packs, load_pack};
 pub use waypoints::WaypointStore;
 
