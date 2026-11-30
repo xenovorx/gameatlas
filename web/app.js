@@ -182,6 +182,14 @@ function sceneMarkers(sc, ctx) {
 }
 
 // ---------------------------------------------------------------- rendering
+/** Reset the per-scene picks when another scene is shown. */
+function enterScene(sceneId) {
+  ui.sceneId = sceneId;
+  ui.floorPick = null;
+  ui.selected = null;
+  listKey = "";
+}
+
 function render(force) {
   if (!ui.pack) return;
   const frame = ui.frame;
@@ -196,7 +204,7 @@ function render(force) {
     return;
   }
   const sceneChanged = sceneId !== ui.sceneId;
-  if (sceneChanged) { ui.sceneId = sceneId; ui.floorPick = null; ui.selected = null; listKey = ""; }
+  if (sceneChanged) enterScene(sceneId);
   const layer = pickLayer(sc, frame);
   const layerChanged = layer.id !== ui.layerId;
 
@@ -854,7 +862,11 @@ function showWaypoint() {
   ui.follow = false;
   $("follow").classList.remove("on");
   $("follow").setAttribute("aria-pressed", "false");
-  if (wp.scene_id !== playerScene()) ui.browse = wp.scene_id;
+  // In the player's own scene, leave any browsed scene; elsewhere, browse to it.
+  ui.browse = wp.scene_id === playerScene() ? null : wp.scene_id;
+  // Switch scenes here, before picking the floor, so render() sees no scene change
+  // and its reset doesn't wipe the floor. render(true) still refits the map.
+  if (wp.scene_id !== ui.sceneId) enterScene(wp.scene_id);
   ui.floorPick = wp.floor_id ?? null;
   render(true);
   centreAboveSheet(wp.coords);
