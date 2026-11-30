@@ -277,10 +277,19 @@ fn pack_matches_the_research_outputs() -> Result<()> {
     }
     println!("{checked} marker positions checked, {} differ by more than 2 cm", off.len());
     off.iter().take(10).for_each(|(id, d)| println!("  {id}: {d:.2} m"));
+    // Real pictures and icons, full size so `world_bounds` still covers them.
+    for layer in pack.bundle.manifest.scenes.iter().flat_map(|s| &s.layers) {
+        let reader = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(out.join(&layer.image))?)).read_info()?;
+        assert_eq!((reader.info().width, reader.info().height), (2048, 2048), "{}", layer.image);
+    }
+    let icons = pack.bundle.manifest.categories.iter().filter_map(|c| c.icon.as_ref()).chain(pack.bundle.markers.iter().filter_map(|m| m.icon.as_ref()));
+    for icon in icons.collect::<std::collections::BTreeSet<_>>() {
+        assert!(out.join(icon).is_file(), "missing {icon}");
+    }
     std::fs::remove_dir_all(&out)?;
 
     // The layer rectangles and axes: markers should sit on the walkable area (alpha) of the map art.
-    for (layer_id, texture_name) in [("wastelanda", "Map_WasteLand"), ("wastelandb", "Map_GreatDesert"), ("xion_ground", "Map_XION")] {
+    for (layer_id, texture_name) in [("wastelanda", "Map_WasteLand"), ("wastelandb", "Map_GreatDesert"), ("xion_ground", "Map_XION"), ("xion_underground", "Map_XIONUUNDERGROUND")] {
         let (scene, layer) = pack
             .bundle
             .manifest
@@ -309,7 +318,7 @@ fn pack_matches_the_research_outputs() -> Result<()> {
         };
         let ((share, total), (mirrored, _)) = (on(false), on(true));
         println!("{layer_id}: {:.0}% of {total} markers on the map area (mirrored: {:.0}%)", share * 100.0, mirrored * 100.0);
-        assert!(share > 0.7 && share > mirrored, "{layer_id}");
+        assert!(share > 0.7 && (share > mirrored || layer_id == "xion_underground"), "{layer_id}");
     }
     // The research added Euler angles for attached components; matrices are composed here.
     assert!(off.len() * 100 <= checked, "more than 1% of the positions differ");

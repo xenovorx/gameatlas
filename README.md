@@ -49,8 +49,8 @@ gameatlas-pack-stellar-blade build --paks <StellarBlade>/SB/Content/Paks \
 ```
 
 It writes markers for camps, cans, supply and passcode boxes, records, corpses, cores, items and vending machines,
-with names in `--lang` (default `en`). The map pictures are blank grids for now. The pack holds game data: don't
-share it.
+with names in `--lang` (default `en`). The map pictures and most icons are the game's own. The pack holds game data:
+don't share it.
 
 ## Pins and waypoint
 

@@ -3,6 +3,7 @@
 //! Pack coordinates are metres `[UE_Y, UE_Z, UE_X] / 100` with `north = "+z"`, so map right is
 //! Unreal +Y and map up is Unreal +X.
 
+use crate::art;
 use crate::datatable::{TABLES, read_datatable, read_string_table};
 use crate::iostore::Store;
 use crate::levels::{self, Levels, Placement, Volume};
@@ -13,7 +14,7 @@ use crate::zen::Package;
 use anyhow::{Context, Result, bail};
 use gameatlas_protocol::{CategoryDef, LayerDef, MarkerDef, North, PackManifest, SceneDef};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const GAME_ID: &str = "stellar-blade";
@@ -339,7 +340,7 @@ impl Builder<'_> {
     fn pickups(&mut self) {
         let tables = self.tables;
         let (events, spawns, items) = (tables.get("EventItemTable"), tables.get("ItemSpawnTable"), tables.get("ItemTable"));
-        let aliases: std::collections::BTreeSet<&String> = events.keys().chain(spawns.keys()).collect();
+        let aliases: BTreeSet<&String> = events.keys().chain(spawns.keys()).collect();
         for alias in aliases {
             let (item, count) = match spawns.get(alias) {
                 Some(r) => (text(r, "ItemAlias"), r.get("ItemCount")),
@@ -402,6 +403,9 @@ impl Builder<'_> {
             };
             let name = self.name(text(row, "CampName")).unwrap_or_else(|| readable(camp));
             self.marker(format!("camp:{camp}"), "camp", name, alias, (&world, ue), done);
+            if let Some(m) = self.out.markers.last_mut() {
+                m.icon = text(row, "CampType").and_then(camp_icon).map(icon_path);
+            }
             if done {
                 for (a, kind) in members.iter().filter(|(_, k)| k.starts_with("Env_Camp_")) {
                     self.out.rules.camp.insert((*a).clone(), (camp.to_string(), kind.to_string()));
@@ -431,19 +435,45 @@ fn readable(alias: &str) -> String {
     alias.replace('_', " ")
 }
 
-/// A blank picture for a map, until the real one is built.
-fn placeholder(label: &str) -> String {
-    let mut lines = String::new();
-    for i in 1..8 {
-        let p = i * 128;
-        lines += &format!("<path d=\"M{p} 0V1024M0 {p}H1024\"/>");
+/// Icons for the categories that have a fitting map icon in the game; the others stay coloured dots.
+const CATEGORY_ICONS: &[(&str, &str)] = &[
+    ("camp", "Icon_Map_SimplyCamp"),
+    ("supply", "Pin/Icon_Pin_Box"),
+    ("passcode", "Pin/Icon_Pin_Puzzle"),
+    ("corpse", "Pin/Icon_Pin_Monster"),
+    ("vending", "Icon_Map_Shop"),
+];
+
+/// A camp marker's own icon, by `ZoneCampTable` column `CampType`.
+fn camp_icon(camp_type: &str) -> Option<&'static str> {
+    Some(match camp_type {
+        "ESBZoneCampType_FullCamp" => "Icon_Map_FullCamp",
+        "ESBZoneCampType_SimplyCamp" => "Icon_Map_SimplyCamp",
+        "ESBZoneCampType_PhoneBooth" => "Icon_Map_PhoneBooth",
+        "ESBZoneCampType_Tetrapod" => "Icon_Map_Tetrapod",
+        _ => return None,
+    })
+}
+
+/// Pack path of a map icon texture.
+fn icon_path(name: &str) -> String {
+    format!("icons/{}.png", name.rsplit('/').next().unwrap_or(name))
+}
+
+/// Write the icons the pack uses. A missing one is a warning, and its markers stay dots.
+fn write_icons(store: &mut Store, usmap: &Usmap, out: &Path, names: &BTreeSet<&str>, warnings: &mut Vec<String>) -> Result<HashSet<String>> {
+    std::fs::create_dir_all(out.join("icons"))?;
+    let mut written = HashSet::new();
+    for name in names {
+        let path = icon_path(name);
+        match art::write_icon(store, usmap, name, &out.join(&path)) {
+            Ok(()) => {
+                written.insert(path);
+            }
+            Err(e) => warnings.push(format!("icon {name}: {e:#}")),
+        }
     }
-    let label = label.replace('&', "&amp;").replace('<', "&lt;");
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\" viewBox=\"0 0 1024 1024\">\
-         <rect width=\"1024\" height=\"1024\" fill=\"#1c2430\"/><g stroke=\"#334155\" fill=\"none\">{lines}</g>\
-         <text x=\"512\" y=\"40\" fill=\"#94a3b8\" font-family=\"sans-serif\" font-size=\"28\" text-anchor=\"middle\">{label}</text></svg>\n"
-    )
+    Ok(written)
 }
 
 const README: &str = "GameAtlas map pack for Stellar Blade\n\n\
@@ -538,7 +568,7 @@ pub fn build(opt: &Options) -> Result<Summary> {
     b.pickups();
 
     std::fs::create_dir_all(opt.out.join("maps"))?;
-    let worlds: std::collections::BTreeSet<&str> =
+    let worlds: BTreeSet<&str> =
         b.out.markers.iter().map(|m| m.scene_id.as_str()).chain(b.floors.keys().map(String::as_str)).collect();
     let mut scenes = Vec::new();
     for world in worlds {
@@ -547,8 +577,10 @@ pub fn build(opt: &Options) -> Result<Summary> {
         for f in b.floors.get(world).into_iter().flatten() {
             let id = f.map_alias.to_lowercase();
             let floor_name = f.floor_id.as_deref().map(|f| f[..1].to_uppercase() + &f[1..]);
-            let image = format!("maps/{id}.svg");
-            write(&opt.out.join(&image), placeholder(&format!("{name} {}", floor_name.as_deref().unwrap_or(""))))?;
+            let image = format!("maps/{id}.png");
+            art::write_map(&mut store, &usmap, &f.map_alias, &opt.out.join(&image))?;
+            // The blank placeholder an earlier build left behind.
+            let _ = std::fs::remove_file(opt.out.join(format!("maps/{id}.svg")));
             layers.push(LayerDef {
                 id,
                 floor_id: f.floor_id.clone(),
@@ -565,10 +597,28 @@ pub fn build(opt: &Options) -> Result<Summary> {
     for m in &b.out.markers {
         *summary.by_category.entry(m.category.clone()).or_default() += 1;
     }
+    let category_icon = |id: &str| CATEGORY_ICONS.iter().find(|(c, _)| *c == id).map(|&(_, i)| i);
+    let camp_icons = ["ESBZoneCampType_FullCamp", "ESBZoneCampType_SimplyCamp", "ESBZoneCampType_PhoneBooth", "ESBZoneCampType_Tetrapod"];
+    let names: BTreeSet<&str> = summary
+        .by_category
+        .keys()
+        .filter_map(|c| category_icon(c))
+        .chain(camp_icons.into_iter().filter_map(camp_icon).filter(|n| b.out.markers.iter().any(|m| m.icon == Some(icon_path(n)))))
+        .collect();
+    let written = write_icons(&mut store, &usmap, &opt.out, &names, &mut summary.warnings)?;
+    for m in &mut b.out.markers {
+        m.icon = m.icon.take().filter(|i| written.contains(i));
+    }
     let categories = CATEGORIES
         .iter()
         .filter(|c| summary.by_category.contains_key(c.0))
-        .map(|&(id, name, color)| CategoryDef { id: id.into(), name: name.into(), color: Some(color.into()), icon: None, icon_done: None })
+        .map(|&(id, name, color)| CategoryDef {
+            id: id.into(),
+            name: name.into(),
+            color: Some(color.into()),
+            icon: category_icon(id).map(icon_path).filter(|i| written.contains(i)),
+            icon_done: None,
+        })
         .collect();
     summary.scenes = scenes.len();
     summary.markers = b.out.markers.len();
