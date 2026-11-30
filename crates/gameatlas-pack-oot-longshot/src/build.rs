@@ -8,6 +8,9 @@
 //! - Dungeons draw one picture per floor (`<Dungeon>_<1F|B1|..>_*Main`); `MapParam`'s `Floor[i].TransY` gives each
 //!   floor's height and `Room[n].Floor` the floors of room `n` (the `DungeonRoom` flag).
 //! - Markers: chests (`TBox`), Gold Skulltulas (`CollectSign`), heart pieces (`CollectHeart`), exits and facilities.
+//! - A field's `MapParam` may list a collectible for both ages when only one has it. Which age really has it comes
+//!   from the actors placed in the `Banc/*/*_{Child,Adult}_*` files (`Hash` = the marker's `InstanceID`). One area's
+//!   actors can sit in another's files (Lake Hylia's are not under its own name), so every file counts.
 
 use crate::{bntx, byml, romfs::Romfs};
 use anyhow::{Context, Result, bail};
@@ -137,10 +140,36 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// The hashes of the actors each age places, from every `Banc/<dir>/*_{Child,Adult}_*.bcett.byml.zs`.
+fn age_actors(fs: &Romfs, romfs: &Path) -> Result<Ages> {
+    let mut ages: Ages = [("child", BTreeSet::new()), ("adult", BTreeSet::new())];
+    for dir in std::fs::read_dir(romfs.join("Banc")).context("listing Banc")? {
+        let dir = dir?;
+        if !dir.file_type()?.is_dir() {
+            continue;
+        }
+        let dir_name = dir.file_name().to_string_lossy().into_owned();
+        for file in std::fs::read_dir(dir.path())? {
+            let name = file?.file_name().to_string_lossy().into_owned();
+            let Some((_, ids)) = ages.iter_mut().find(|(era, _)| name.contains(&format!("_{}_", capitalize(era)))) else { continue };
+            if !name.ends_with(".bcett.byml.zs") {
+                continue;
+            }
+            let rel = format!("Banc/{dir_name}/{name}");
+            let v = byml::parse(&fs.read(&rel)?).with_context(|| format!("parsing {rel}"))?;
+            ids.extend(v["Actors"].as_array().into_iter().flatten().filter_map(|a| a["Hash"].as_u64()));
+        }
+    }
+    Ok(ages)
+}
+
+type Ages = [(&'static str, BTreeSet<u64>); 2];
+
 struct Ctx<'a> {
     fs: &'a Romfs,
     out: &'a Path,
     textures: BTreeSet<String>,
+    ages: Ages,
     opts: &'a Options,
 }
 
@@ -186,7 +215,8 @@ pub fn build(romfs: &Path, out: &Path, opts: &Options) -> Result<Summary> {
             }
         }
     }
-    let ctx = Ctx { fs: &fs, out, textures, opts };
+    let ages = age_actors(&fs, romfs)?;
+    let ctx = Ctx { fs: &fs, out, textures, ages, opts };
 
     let mut summary = Summary::default();
     let mut scenes: Vec<SceneDef> = Vec::new();
@@ -326,7 +356,8 @@ fn field(
         }
         let p = &params[*banc];
         let rule = rules.scenes.entry(scene_id.clone()).or_default();
-        field_markers(scene_id, p, &when, markers, rule);
+        // Also for a scene with one picture for both ages (Gerudo's Fortress): its actors can still differ.
+        field_markers(scene_id, p, &when, &ctx.ages, markers, rule);
     }
     Ok(())
 }
@@ -368,18 +399,35 @@ fn heart(scene: &str, floor: Option<&str>, h: &Value, rule: &mut SceneRules) -> 
     Some(m)
 }
 
-fn field_markers(scene: &str, p: &Value, when: &BTreeMap<String, Value>, out: &mut Vec<MarkerDef>, rule: &mut SceneRules) {
+/// `when` for a collectible by the ages that place its actor: one age only, or any (both). `None` if neither does.
+fn actor_when(ages: &[(&str, BTreeSet<u64>)], id: u64) -> Option<BTreeMap<String, Value>> {
+    let found: Vec<&str> = ages.iter().filter(|(_, ids)| ids.contains(&id)).map(|(era, _)| *era).collect();
+    match found[..] {
+        [] => None,
+        [era] => Some(BTreeMap::from([("era".into(), json!(era))])),
+        _ => Some(BTreeMap::new()),
+    }
+}
+
+fn field_markers(scene: &str, p: &Value, when: &BTreeMap<String, Value>, ages: &[(&str, BTreeSet<u64>)], out: &mut Vec<MarkerDef>, rule: &mut SceneRules) {
     let mut add = |mut m: MarkerDef| {
+        // Collectible ids end in the actor's hash.
+        let by_actor = if matches!(m.category.as_str(), "heart" | "skulltula" | "chest") {
+            m.id.rsplit('-').next().and_then(|n| n.parse().ok()).and_then(|id| actor_when(ages, id))
+        } else {
+            None
+        };
         // Both ages usually share a collectible: keep one marker, valid for both.
         if let Some(prev) = out.iter_mut().find(|o| {
             o.scene_id == m.scene_id && o.category == m.category && (o.coords[0] - m.coords[0]).abs() < 1.0 && (o.coords[2] - m.coords[2]).abs() < 1.0
         }) {
-            if prev.when != m.when {
+            // Two actors on one spot (or one listed by both ages): valid for every age either one is.
+            if prev.when != *by_actor.as_ref().unwrap_or(&m.when) {
                 prev.when.clear();
             }
             return;
         }
-        m.when = when.clone();
+        m.when = by_actor.unwrap_or_else(|| when.clone());
         out.push(m);
     };
     for h in p["CollectHeartAll"].as_array().into_iter().flatten() {
@@ -492,6 +540,21 @@ fn dungeon(ctx: &Ctx, name: &str, cap: &Value, p: &Value, markers: &mut Vec<Mark
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_collectible_gets_the_age_that_places_it() {
+        let ages = [("child", BTreeSet::from([1, 3])), ("adult", BTreeSet::from([2, 3]))];
+        // Both ages' MapParam list all of them.
+        let signs: Vec<Value> = (1..=4).map(|i| json!({"InstanceID": i, "Trans": [i * 10, 0, 0]})).collect();
+        let p = json!({"CollectSignAll": signs});
+        let (mut out, mut rule) = (Vec::new(), SceneRules::default());
+        for era in ["child", "adult"] {
+            let when = BTreeMap::from([("era".to_string(), json!(era))]);
+            field_markers("S", &p, &when, &ages, &mut out, &mut rule);
+        }
+        let eras: Vec<Option<&str>> = out.iter().map(|m| m.when.get("era").and_then(Value::as_str)).collect();
+        assert_eq!(eras, [Some("child"), Some("adult"), None, None]);
+    }
 
     #[test]
     fn readable_names() {
