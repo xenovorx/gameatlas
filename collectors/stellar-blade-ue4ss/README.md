@@ -30,7 +30,8 @@ The slot is the newest `StellarBladeSaveNN.sav` by modification time; `--slot N`
    ("Crashed calling FText constructor"). Rename `ue4ss/UE4SS_Signatures/FText_Constructor.lua` to
    `dFText_Constructor.lua` (the fork's own advice after a game update).
 
-**Status:** tested in the game 2026-11-29 under Proton-CachyOS: live position and facing written 5×/s.
+**Status:** tested in the game under Proton-CachyOS: live position and facing written 5×/s (2026-11-29), and kept
+through several area travels (2026-11-30). Sampling pauses from a map load until 5 s after the player restarts.
 
 ## Type map for pack builders
 
