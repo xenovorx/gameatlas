@@ -3,8 +3,8 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use gameatlas_core::{
-    FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, WaypointStore, discover_packs, load_pack,
-    longshot, spawn_collector,
+    FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, StellarBladeCollector, WaypointStore,
+    discover_packs, load_pack, longshot, spawn_collector, stellar_blade,
 };
 use gameatlas_server::{AppState, router, spawn_slot_follower};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -39,6 +39,16 @@ struct Args {
     /// in the game folder's longshot_env.txt.
     #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["mock", "telemetry_file"])]
     longshot: Option<PathBuf>,
+    /// Follow Stellar Blade: the UE4SS mod's file (`--telemetry-file`) for the live position, and the save
+    /// folder (`--save-dir`) for the save slot.
+    #[arg(long, requires_all = ["telemetry_file", "save_dir"], conflicts_with_all = ["mock", "longshot"])]
+    stellar_blade: bool,
+    /// Stellar Blade's save folder (`.../SB/Saved/SaveGames/<Steam ID>`).
+    #[arg(long, value_name = "DIR", requires = "stellar_blade")]
+    save_dir: Option<PathBuf>,
+    /// Use this save slot instead of the newest save's.
+    #[arg(long, value_name = "NN", requires = "stellar_blade", value_parser = clap::value_parser!(u8).range(0..=99))]
+    slot: Option<u8>,
     /// Where waypoints are saved (default: the user data folder's `state`).
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -116,7 +126,8 @@ async fn main() -> Result<()> {
         .pack
         .clone()
         .or_else(|| args.mock.then(|| "demo".to_string()))
-        .or_else(|| args.longshot.is_some().then(|| longshot::GAME_ID.to_string()));
+        .or_else(|| args.longshot.is_some().then(|| longshot::GAME_ID.to_string()))
+        .or_else(|| args.stellar_blade.then(|| stellar_blade::GAME_ID.to_string()));
     let active = match &want {
         Some(id) => match packs.iter().position(|p| p.id() == id) {
             Some(i) => Some(i),
@@ -140,6 +151,11 @@ async fn main() -> Result<()> {
     if args.mock {
         let Some(i) = active else { bail!("--mock needs a pack (none found)") };
         spawn_collector(MockCollector::new(packs[i].bundle.clone()), hub.clone());
+    } else if let (true, Some(path), Some(saves)) = (args.stellar_blade, &args.telemetry_file, &args.save_dir) {
+        if !active.is_some_and(|i| packs[i].bundle.manifest.game_id == stellar_blade::GAME_ID) {
+            tracing::warn!("no {} pack: there is no map to show the player on", stellar_blade::GAME_ID);
+        }
+        spawn_collector(StellarBladeCollector::new(path, saves, args.slot), hub.clone());
     } else if let Some(path) = &args.telemetry_file {
         spawn_collector(FileWatcherCollector::new(path), hub.clone());
     } else if let Some(arg) = &args.longshot {
@@ -155,7 +171,7 @@ async fn main() -> Result<()> {
         let north = pack.map(|p| p.bundle.manifest.north).unwrap_or_default();
         spawn_collector(LongshotCollector::new(socket, rules, north), hub.clone());
     } else {
-        tracing::info!("no collector: pass --mock, --longshot or --telemetry-file <path>");
+        tracing::info!("no collector: pass --mock, --longshot, --stellar-blade or --telemetry-file <path>");
     }
 
     let state = AppState::new(hub, packs, active, Some(store));

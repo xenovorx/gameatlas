@@ -184,8 +184,8 @@ fn collect_radius(pack: &PackBundle, scene_id: &str) -> f64 {
 /// Watches a JSON file holding one `TelemetryFrame` and publishes it whenever it changes.
 ///
 /// Writers should write a temporary file and rename it over the target; the watcher watches the
-/// folder, so renames, re-creations and in-place writes are all seen. A half-written file fails
-/// to parse and is skipped until the next change.
+/// folder (creating it if needed), so renames, re-creations and in-place writes are all seen. A
+/// half-written file fails to parse and is skipped until the next change.
 pub struct FileWatcherCollector {
     path: PathBuf,
     /// Re-check interval as a fallback for file systems without change events.
@@ -198,7 +198,7 @@ impl FileWatcherCollector {
     }
 }
 
-fn read_frame(path: &Path) -> Result<TelemetryFrame> {
+pub(crate) fn read_frame(path: &Path) -> Result<TelemetryFrame> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let mut f: TelemetryFrame =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
@@ -208,8 +208,28 @@ fn read_frame(path: &Path) -> Result<TelemetryFrame> {
     Ok(f)
 }
 
-fn modified(path: &Path) -> Option<std::time::SystemTime> {
+pub(crate) fn modified(path: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Watch one file through its folder, creating the folder if it isn't there yet (the writer may not
+/// have run). Each change to the file sends `()`; keep the watcher alive while receiving.
+pub(crate) fn watch_file(path: &Path) -> Result<(notify::RecommendedWatcher, tokio::sync::mpsc::Receiver<()>)> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let file_name = path.file_name().context("telemetry path has no file name")?.to_os_string();
+    let (tx, rx) = tokio::sync::mpsc::channel::<()>(16);
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res
+            && !matches!(ev.kind, EventKind::Access(_))
+            && ev.paths.iter().any(|p| p.file_name() == Some(file_name.as_os_str()))
+        {
+            let _ = tx.try_send(());
+        }
+    })?;
+    watcher.watch(dir, RecursiveMode::NonRecursive).with_context(|| format!("watching {}", dir.display()))?;
+    tracing::info!("watching {}", path.display());
+    Ok((watcher, rx))
 }
 
 impl Collector for FileWatcherCollector {
@@ -218,19 +238,7 @@ impl Collector for FileWatcherCollector {
     }
 
     async fn run(self, hub: Hub) -> Result<()> {
-        let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
-        let file_name = self.path.file_name().context("telemetry path has no file name")?.to_os_string();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(16);
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(ev) = res
-                && !matches!(ev.kind, EventKind::Access(_))
-                && ev.paths.iter().any(|p| p.file_name() == Some(file_name.as_os_str()))
-            {
-                let _ = tx.try_send(());
-            }
-        })?;
-        watcher.watch(&dir, RecursiveMode::NonRecursive).with_context(|| format!("watching {}", dir.display()))?;
-        tracing::info!("watching {}", self.path.display());
+        let (watcher, mut rx) = watch_file(&self.path)?;
 
         let mut last_mtime = None;
         let publish = |hub: &Hub, last_mtime: &mut Option<std::time::SystemTime>| {
@@ -334,6 +342,20 @@ mod tests {
         std::fs::write(&path, "{ not json").unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(hub.latest().unwrap().ts_ms, 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn file_watcher_creates_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not/yet/telemetry.json");
+        let hub = Hub::new(WaypointState::default());
+        let mut rx = hub.subscribe_frames();
+        let task = spawn_collector(FileWatcherCollector::new(&path), hub.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        std::fs::write(&path, r#"{"game_id":"demo","ts_ms":9}"#).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.changed()).await.expect("a frame").unwrap();
+        assert_eq!(hub.latest().unwrap().ts_ms, 9);
         task.abort();
     }
 

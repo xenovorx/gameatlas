@@ -25,7 +25,8 @@ const ui = {
   hiddenCats: new Set(store.get("hiddenCats", [])),
   sheetOpen: store.get("sheetOpen", true),
   dropMode: false,       // the next tap on the map drops a pin
-  lastFrameAt: 0,
+  lastFrameAt: 0,        // when the shown frame was sampled, on this device's clock
+  clockOffset: 0,        // server clock minus this device's clock, ms
 };
 
 // ---------------------------------------------------------------- map
@@ -965,29 +966,41 @@ function setStatus(state, title) {
   d.className = "dot " + state;
   d.title = title;
 }
+// "Live" goes by when the frame was sampled (ts_ms), not when it arrived: the server also sends the
+// last frame it has, which may be from yesterday's session. A frame without ts_ms counts from arrival.
+let connected = false;
+function takeFrame(frame) {
+  ui.frame = frame;
+  if (frame) ui.lastFrameAt = frame.ts_ms ? frame.ts_ms - ui.clockOffset : Date.now();
+  updateStatus();
+}
+function updateStatus() {
+  if (!connected) return;
+  if (ui.lastFrameAt && Date.now() - ui.lastFrameAt <= 5000) setStatus("on", "Live");
+  else setStatus("stale", "Connected, no game data for 5 s");
+}
 
 let retry = 1000;
 function connect() {
   const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + location.pathname.replace(/[^/]*$/, "") + "ws");
-  ws.onopen = () => { retry = 1000; setStatus("on", "Live"); };
+  ws.onopen = () => { retry = 1000; connected = true; updateStatus(); };
   ws.onmessage = (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
-    if (msg.type === "frame") { ui.frame = msg.frame; ui.lastFrameAt = Date.now(); render(); }
+    if (msg.type === "hello") {
+      if (msg.now_ms) ui.clockOffset = msg.now_ms - Date.now();
+    } else if (msg.type === "frame") { takeFrame(msg.frame); render(); }
     else if (msg.type === "waypoints") acceptWaypoints(msg.waypoints);
   };
   ws.onclose = () => {
+    connected = false;
     setStatus("off", "Not connected, retrying");
     setTimeout(connect, retry);
     retry = Math.min(retry * 2, 10000);
   };
   ws.onerror = () => ws.close();
 }
-setInterval(() => {
-  const d = $("status");
-  if (d.classList.contains("on") && ui.lastFrameAt && Date.now() - ui.lastFrameAt > 5000) setStatus("stale", "Connected, no game data for 5 s");
-  else if (d.classList.contains("stale") && Date.now() - ui.lastFrameAt <= 5000) setStatus("on", "Live");
-}, 1000);
+setInterval(updateStatus, 1000);
 
 async function start() {
   try {
