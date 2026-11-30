@@ -92,25 +92,49 @@ end
 -- the engine; during a loading screen that can be the loading-screen thread, and reading the pawn
 -- there while the level is swapped crashed the game (2026-11-30, SlateLoadingThread). So nothing
 -- is sampled from the start of a map load until a few seconds after it.
+-- Both guards give up if they never let go, so a UE4SS quirk can't silence the mod for good.
 local SETTLE_TICKS = 25 -- 5 s
+local LOAD_TIMEOUT_TICKS = 300 -- 60 s without the "load finished" hook
+local THREAD_CHECK_TRIES = 25
 local loading = false
+local loading_ticks = 0
 local settle = 0
 
+local function log(msg) print("[GameAtlasTelemetry] " .. msg .. "\n") end
+
 local hooked, hook_err = pcall(function()
-    RegisterLoadMapPreHook(function() loading = true end)
+    RegisterLoadMapPreHook(function()
+        loading, loading_ticks = true, 0
+        log("map load started")
+    end)
     RegisterLoadMapPostHook(function()
-        settle = SETTLE_TICKS
-        loading = false
+        loading, settle = false, SETTLE_TICKS
+        log("map load finished")
     end)
 end)
 if not hooked then warn_once("no map load hooks: " .. tostring(hook_err)) end
 
+local seen_game_thread, refused = false, 0
 local function on_game_thread()
-    return not IsInGameThread or IsInGameThread()
+    if not IsInGameThread then return true end
+    if IsInGameThread() then
+        seen_game_thread = true
+        return true
+    end
+    if seen_game_thread then return false end
+    -- It has never said yes: this build's answer can't be trusted.
+    refused = refused + 1
+    if refused == THREAD_CHECK_TRIES then log("IsInGameThread is never true here: ignoring it") end
+    return refused >= THREAD_CHECK_TRIES
 end
 
 LoopAsync(INTERVAL_MS, function()
-    if loading then return false end
+    if loading then
+        loading_ticks = loading_ticks + 1
+        if loading_ticks < LOAD_TIMEOUT_TICKS then return false end
+        loading = false
+        log("no end of the map load seen: sampling again")
+    end
     if settle > 0 then
         settle = settle - 1
         return false
