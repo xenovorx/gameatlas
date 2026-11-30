@@ -156,6 +156,16 @@ pub struct PackManifest {
     /// File with the markers, relative to the pack folder (default `markers.json`).
     #[serde(default)]
     pub markers: Option<String>,
+    /// What the UI calls the player ("Link is here", "◀ Link"); default "Player".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_name: Option<String>,
+    /// Zoom steps added after fitting a new map picture (e.g. 1 for pictures with wide empty margins).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fit_zoom_offset: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

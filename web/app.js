@@ -86,20 +86,27 @@ function gameDone(m) {
 }
 function isDone(m) { return gameDone(m) || ui.manual.has(m.id); }
 
-/** The picture for a marker (its own, else its category's), or null for a dot. Found ones are greyed by CSS. */
-function iconOf(m) {
-  return m.icon || category(m.category).icon || null;
+/** What the pack calls the player ("Link"). */
+function playerName() { return (ui.pack && ui.pack.manifest.player_name) || "Player"; }
+
+/** The picture for a marker (its own, else its category's), or null for a dot. A found marker uses the category's
+ *  `icon_done` when it has a different one (e.g. an open chest); otherwise CSS greys the normal icon. */
+function iconOf(m, done) {
+  const cat = category(m.category);
+  if (done && !m.icon && cat.icon_done && cat.icon_done !== cat.icon) return { src: cat.icon_done, own: true };
+  const src = m.icon || cat.icon || null;
+  return src ? { src, own: false } : null;
 }
 /** A small element showing the marker's icon (or a coloured dot), for the map, the list and the pills. */
 function iconEl(m, done, size) {
-  const src = iconOf(m);
+  const pic = iconOf(m, done);
   const cat = category(m.category);
   const el = document.createElement("div");
-  el.className = "ic" + (done ? " done" : "") + (src ? "" : " dot") + (isPlace(m) ? " place" : "");
+  el.className = "ic" + (done ? " done" : "") + (pic && pic.own ? " own-done" : "") + (pic ? "" : " dot") + (isPlace(m) ? " place" : "");
   el.style.width = el.style.height = size + "px";
-  if (src) {
+  if (pic) {
     const img = document.createElement("img");
-    img.src = assetUrl(src);
+    img.src = assetUrl(pic.src);
     img.alt = "";
     if (m.icon_rotate) img.style.transform = `rotate(${m.icon_rotate}deg)`;
     el.append(img);
@@ -185,8 +192,9 @@ function render(force) {
     map.setMaxBounds(bounds.pad(0.5));
     if (sceneChanged || !ui.layerId || force) {
       map.fitBounds(bounds, { animate: false });
-      // Game pictures have wide empty margins: start one step closer.
-      map.setZoom(map.getZoom() + 1, { animate: false });
+      // Some packs' pictures have wide empty margins: start that many steps closer.
+      const extra = Number(ui.pack.manifest.fit_zoom_offset) || 0;
+      if (extra) map.setZoom(map.getZoom() + extra, { animate: false });
     }
     ui.layerId = layer.id;
   }
@@ -216,7 +224,7 @@ function renderHeader(sc, layer) {
     if (c) for (const [k, v] of Object.entries(c)) if (k !== "seconds") parts.push(`${k} ${v}`);
     if (f.location && f.location.scene_id !== sc.id) {
       const ps = scene(f.location.scene_id);
-      parts.push(`Link is in ${ps ? ps.name : f.location.scene_id}`);
+      parts.push(`${playerName()} is in ${ps ? ps.name : f.location.scene_id}`);
     }
   } else parts.push("Waiting for the game…");
   $("sub").textContent = parts.join(" · ");
@@ -476,7 +484,7 @@ function renderZones() {
       what.textContent = sc.name;
       const counts = document.createElement("span");
       counts.className = "counts";
-      if (sc.id === here) counts.append(document.createTextNode("Link is here "));
+      if (sc.id === here) counts.append(document.createTextNode(`${playerName()} is here `));
       for (const c of cats) {
         const all = items.filter((m) => m.category === c.id);
         if (!all.length) continue;
@@ -648,6 +656,8 @@ async function start() {
     if (!res.ok) throw new Error(await res.text());
     ui.pack = await res.json();
     document.title = "GameAtlas · " + ui.pack.manifest.name;
+    $("back-to-link").textContent = "◀ " + playerName();
+    $("follow").title = `Keep ${playerName()} in view`;
     renderCategoryPills();
     const st = await (await fetch("api/state")).json();
     ui.frame = st.frame;

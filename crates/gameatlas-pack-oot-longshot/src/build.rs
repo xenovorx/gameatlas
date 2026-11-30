@@ -247,6 +247,9 @@ pub fn build(romfs: &Path, out: &Path, opts: &Options) -> Result<Summary> {
         categories,
         scenes,
         markers: None,
+        player_name: Some("Link".into()),
+        // The game's map pictures have wide empty margins: start one zoom step closer than "fit".
+        fit_zoom_offset: 1.0,
     };
     write_json(&out.join("manifest.json"), &manifest)?;
     write_json(&out.join("markers.json"), &markers)?;
@@ -434,7 +437,13 @@ fn dungeon(ctx: &Ctx, name: &str, cap: &Value, p: &Value, markers: &mut Vec<Mark
     for (i, floor) in names.iter().enumerate() {
         // The floor's base picture: `_Main`, else the first state / water level (`State00`, `Lv1`).
         let prefix = format!("Dungeon/{name}_{floor}_");
-        let Some(tex) = ctx.textures.iter().filter(|t| t.starts_with(&prefix) && t.ends_with("_Main")).min() else {
+        // Exact `_Main` first: `.min()` alone would pick `…_Lv1_Main` over `…_Main` ('L' < 'M').
+        let exact = format!("{prefix}Main");
+        let Some(tex) = ctx
+            .textures
+            .get(&exact)
+            .or_else(|| ctx.textures.iter().filter(|t| t.starts_with(&prefix) && t.ends_with("_Main")).min())
+        else {
             continue;
         };
         let stem = tex.trim_start_matches("Dungeon/");

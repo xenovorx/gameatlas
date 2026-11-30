@@ -183,10 +183,8 @@ impl Translator {
         }
 
         let mut counters = BTreeMap::new();
-        for key in ["rupees"] {
-            if let Some(v) = game[key].as_i64() {
-                counters.insert(key.to_string(), v);
-            }
+        if let Some(v) = game["rupees"].as_i64() {
+            counters.insert("rupees".to_string(), v);
         }
         if let (Some(l), Some(m)) = (game["life"].as_i64(), game["max_life"].as_i64()) {
             context.insert("hearts".into(), json!(format!("{}/{}", l as f64 / 4.0, m / 4)));
@@ -307,7 +305,10 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: S, tr: &mut Tran
             tracing::debug!("longshot: unreadable line");
             continue;
         };
+        // `resubscribe`: the scene's flag list may have changed. `force`: the bridge dropped changes (`more > 0`),
+        // so subscribe again even with the same flags; the reply's samples re-read them (a subscribe replaces the last).
         let mut resubscribe = false;
+        let mut force = false;
         match msg["event"].as_str() {
             Some("oot") => {
                 let game = &msg["game"];
@@ -315,8 +316,9 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: S, tr: &mut Tran
                 if let Some(f) = tr.frame(game) {
                     hub.publish(f);
                 }
+                resubscribe |= tr.map != before;
                 // The bridge holds 32 changes; past that, re-read the scene's flags.
-                resubscribe |= tr.map != before || game["more"].as_u64().unwrap_or(0) > 0;
+                force |= game["more"].as_u64().unwrap_or(0) > 0;
             }
             Some("map") => {
                 tr.map = msg["map"].as_str().map(str::to_string);
@@ -340,9 +342,9 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: S, tr: &mut Tran
                 }
             }
         }
-        if resubscribe {
+        if resubscribe || force {
             let want = tr.flags_for(tr.map.as_deref());
-            if want != flags {
+            if force || want != flags {
                 flags = want;
                 wr.write_all(subscribe_line(next_id, tr, every).as_bytes()).await?;
                 next_id += 1;
@@ -459,6 +461,14 @@ mod tests {
         let f = rx.borrow_and_update().clone().unwrap();
         assert_eq!(f.session.profile_slot.as_deref(), Some("02"));
         assert_eq!(f.location.unwrap().scene_id, "HyruleField");
+        // Same scene, but the bridge dropped changes: subscribe again with the same flags.
+        let mut g = sample();
+        g["more"] = json!(11);
+        swr.write_all(format!("{}\n", json!({"event":"oot","sub":3,"frame":3,"game":g})).as_bytes()).await.unwrap();
+        let again: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(again["cmd"], "subscribe");
+        assert_eq!(again["flags"], resub["flags"]);
+        assert_ne!(again["id"], resub["id"]);
         drop(swr);
         drop(lines);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;

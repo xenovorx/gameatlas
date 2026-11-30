@@ -101,6 +101,9 @@ button.titles { background: none; border: 0; color: inherit; font: inherit; text
 .ic.done img { filter: grayscale(1) brightness(.85) drop-shadow(0 1px 2px rgba(0,0,0,.7)); }
 .ic.done { opacity: .5; }
 .ic.dot.done { background: #777 !important; }
+/* the pack's own "found" picture: keep its colours, only the tick */
+.ic.done.own-done { opacity: .85; }
+.ic.done.own-done img { filter: drop-shadow(0 1px 2px rgba(0,0,0,.7)); }
 .ic.done::after { content: "✓"; position: absolute; right: -4px; bottom: -4px; color: var(--ok); font-weight: 900; font-size: 15px; text-shadow: 0 0 3px #000, 0 0 3px #000; }
 .ic.sel { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 50%; }
 .chip .ic { margin-right: 6px; vertical-align: middle; }
