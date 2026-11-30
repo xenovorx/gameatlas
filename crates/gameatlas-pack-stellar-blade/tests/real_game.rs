@@ -160,6 +160,16 @@ fn map_textures_decode() -> Result<()> {
             }
         };
         *formats.entry(format.clone()).or_insert(0) += 1;
+        if name == "Map_WasteLand" {
+            // Wave-1 research (4b2 step 1): the map art has a pale fill outside the area (alpha 0)
+            // and alpha is a near-binary area mask covering about 15% of the picture.
+            let p = &image.data[..4];
+            assert!(p[0].abs_diff(188) <= 8 && p[1].abs_diff(230) <= 8 && p[2].abs_diff(251) <= 8 && p[3] == 0, "Map_WasteLand (0,0) = {p:?}");
+            let alpha: Vec<u8> = image.data.iter().skip(3).step_by(4).copied().collect();
+            let inside = alpha.iter().filter(|&&a| a >= 128).count() as f64 / alpha.len() as f64;
+            let binary = alpha.iter().filter(|&&a| !(16..=239).contains(&a)).count() as f64 / alpha.len() as f64;
+            assert!((0.10..0.25).contains(&inside) && binary > 0.97, "Map_WasteLand alpha: inside {inside:.3}, near-binary {binary:.3}");
+        }
         // The research previews are every 4th pixel of the full picture. Its decoder has a bug for
         // 2048² BGRA textures: it matches the mip header too early and starts 15 bytes before the
         // pixels, so compare those against our pixels shifted the same way.
