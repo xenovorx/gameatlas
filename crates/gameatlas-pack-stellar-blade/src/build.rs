@@ -271,6 +271,8 @@ impl SaveRules {
 
 struct Content {
     markers: Vec<MarkerDef>,
+    /// Textures of the markers' own icons.
+    icons: BTreeSet<String>,
     rules: SaveRules,
     /// Things the tables list for a real world that no level places, by category.
     unplaced: BTreeMap<&'static str, usize>,
@@ -306,6 +308,14 @@ impl Builder<'_> {
             icon_rotate: None,
             id,
         });
+    }
+
+    /// Give the marker just added its own icon.
+    fn set_icon(&mut self, texture: Option<&str>) {
+        if let (Some(m), Some(t)) = (self.out.markers.last_mut(), texture) {
+            m.icon = Some(icon_path(t));
+            self.out.icons.insert(t.to_string());
+        }
     }
 
     /// Whether an alias belongs to a world the game really has (test zones don't).
@@ -359,6 +369,7 @@ impl Builder<'_> {
                 name += &format!(" ×{n}");
             }
             self.marker(format!("item:{alias}"), category, name, alias, (&world, ue), true);
+            self.set_icon(row.and_then(|r| text(r, "Asset2D")).and_then(item_icon));
         }
     }
 
@@ -403,9 +414,7 @@ impl Builder<'_> {
             };
             let name = self.name(text(row, "CampName")).unwrap_or_else(|| readable(camp));
             self.marker(format!("camp:{camp}"), "camp", name, alias, (&world, ue), done);
-            if let Some(m) = self.out.markers.last_mut() {
-                m.icon = text(row, "CampType").and_then(camp_icon).map(icon_path);
-            }
+            self.set_icon(text(row, "CampType").and_then(camp_icon));
             if done {
                 for (a, kind) in members.iter().filter(|(_, k)| k.starts_with("Env_Camp_")) {
                     self.out.rules.camp.insert((*a).clone(), (camp.to_string(), kind.to_string()));
@@ -435,22 +444,37 @@ fn readable(alias: &str) -> String {
     alias.replace('_', " ")
 }
 
-/// Icons for the categories that have a fitting map icon in the game; the others stay coloured dots.
+/// Each category's icon, as a texture under `Art/UI/Texture/`. Pickups and materials normally carry
+/// their item's own picture; these are what they show without one.
 const CATEGORY_ICONS: &[(&str, &str)] = &[
-    ("camp", "Icon_Map_SimplyCamp"),
-    ("supply", "Pin/Icon_Pin_Box"),
-    ("passcode", "Pin/Icon_Pin_Puzzle"),
-    ("corpse", "Pin/Icon_Pin_Monster"),
-    ("vending", "Icon_Map_Shop"),
+    ("camp", "Map/Icon_Map_SimplyCamp"),
+    ("can", "Item/Icon_Item_Can"),
+    ("supply", "Map/Pin/Icon_Pin_Box"),
+    ("passcode", "Map/Pin/Icon_Pin_Puzzle"),
+    ("records", "Album/Icons/Icon_Book"),
+    ("corpse", "Map/Pin/Icon_Pin_Monster"),
+    ("body_core", "Item/BodyCore"),
+    ("beta_core", "Item/betacore"),
+    ("pickup", "Map/Pin/Icon_Pin_Check"),
+    ("material", "Item/Material/NanoMaterial_Low"),
+    ("vending", "Map/Icon_Map_Shop"),
 ];
+
+/// An item's picture (`ItemTable` column `Asset2D`, e.g. `Texture2D'/Game/Art/UI/Texture/Item/X.X'`)
+/// as a texture under `Art/UI/Texture/`.
+pub fn item_icon(asset: &str) -> Option<&str> {
+    let (_, rest) = asset.split_once("/Game/Art/UI/Texture/")?;
+    let name = rest.split(['.', '\'']).next()?;
+    (!name.is_empty()).then_some(name)
+}
 
 /// A camp marker's own icon, by `ZoneCampTable` column `CampType`.
 fn camp_icon(camp_type: &str) -> Option<&'static str> {
     Some(match camp_type {
-        "ESBZoneCampType_FullCamp" => "Icon_Map_FullCamp",
-        "ESBZoneCampType_SimplyCamp" => "Icon_Map_SimplyCamp",
-        "ESBZoneCampType_PhoneBooth" => "Icon_Map_PhoneBooth",
-        "ESBZoneCampType_Tetrapod" => "Icon_Map_Tetrapod",
+        "ESBZoneCampType_FullCamp" => "Map/Icon_Map_FullCamp",
+        "ESBZoneCampType_SimplyCamp" => "Map/Icon_Map_SimplyCamp",
+        "ESBZoneCampType_PhoneBooth" => "Map/Icon_Map_PhoneBooth",
+        "ESBZoneCampType_Tetrapod" => "Map/Icon_Map_Tetrapod",
         _ => return None,
     })
 }
@@ -460,7 +484,7 @@ fn icon_path(name: &str) -> String {
     format!("icons/{}.png", name.rsplit('/').next().unwrap_or(name))
 }
 
-/// Write the icons the pack uses. A missing one is a warning, and its markers stay dots.
+/// Write the icons the pack uses. A missing one is a warning, and its markers get the category's.
 fn write_icons(store: &mut Store, usmap: &Usmap, out: &Path, names: &BTreeSet<&str>, warnings: &mut Vec<String>) -> Result<HashSet<String>> {
     std::fs::create_dir_all(out.join("icons"))?;
     let mut written = HashSet::new();
@@ -560,7 +584,7 @@ pub fn build(opt: &Options) -> Result<Summary> {
 
     let positions = Positions::new(&levels, &tables);
     let floors = floors(&levels, &tables, &positions.persistent)?;
-    let content = Content { markers: Vec::new(), rules: SaveRules::default(), unplaced: BTreeMap::new() };
+    let content = Content { markers: Vec::new(), icons: BTreeSet::new(), rules: SaveRules::default(), unplaced: BTreeMap::new() };
     let mut b = Builder { tables: &tables, positions, floors, texts, out: content };
     b.camps();
     b.cans();
@@ -598,12 +622,11 @@ pub fn build(opt: &Options) -> Result<Summary> {
         *summary.by_category.entry(m.category.clone()).or_default() += 1;
     }
     let category_icon = |id: &str| CATEGORY_ICONS.iter().find(|(c, _)| *c == id).map(|&(_, i)| i);
-    let camp_icons = ["ESBZoneCampType_FullCamp", "ESBZoneCampType_SimplyCamp", "ESBZoneCampType_PhoneBooth", "ESBZoneCampType_Tetrapod"];
     let names: BTreeSet<&str> = summary
         .by_category
         .keys()
         .filter_map(|c| category_icon(c))
-        .chain(camp_icons.into_iter().filter_map(camp_icon).filter(|n| b.out.markers.iter().any(|m| m.icon == Some(icon_path(n)))))
+        .chain(b.out.icons.iter().map(String::as_str))
         .collect();
     let written = write_icons(&mut store, &usmap, &opt.out, &names, &mut summary.warnings)?;
     for m in &mut b.out.markers {

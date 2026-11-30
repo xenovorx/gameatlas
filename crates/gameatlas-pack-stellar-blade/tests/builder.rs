@@ -1,6 +1,6 @@
 //! The pack builder's rules and the `.pak` / `.locres` readers, on synthetic data.
 
-use gameatlas_pack_stellar_blade::build::{SaveRules, env_category, map_bounds, pack_coords, persistent_levels, world_of};
+use gameatlas_pack_stellar_blade::build::{SaveRules, env_category, item_icon, map_bounds, pack_coords, persistent_levels, world_of};
 use gameatlas_pack_stellar_blade::levels::{Aliases, Transform, Volume};
 use gameatlas_pack_stellar_blade::{locres, pak::Pak};
 use std::collections::HashSet;
@@ -157,4 +157,11 @@ fn save_rules_are_toml() {
     let toml = rules.to_toml();
     assert!(toml.contains("[env]\n\"A_EnvS_1\" = \"Env_RecordsObject\"\n"), "{toml}");
     assert!(toml.contains("\"A_EnvS_2\" = { camp = \"A_Camp_01\", type = \"Env_Camp_Chair\" }"), "{toml}");
+}
+
+#[test]
+fn item_pictures_from_the_item_table() {
+    assert_eq!(item_icon("/Game/Art/UI/Texture/Item/BodyCore.BodyCore"), Some("Item/BodyCore"));
+    assert_eq!(item_icon("Texture2D'/Game/Art/UI/Texture/Album/Icons/Icon_Book.Icon_Book'"), Some("Album/Icons/Icon_Book"));
+    assert_eq!(item_icon("/Game/Art/Item/BP_Thing.BP_Thing"), None);
 }

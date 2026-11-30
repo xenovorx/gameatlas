@@ -10,7 +10,7 @@ use crate::zen::Package;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 
-const TEXTURES: &str = "SB/Content/Art/UI/Texture/Map";
+const TEXTURES: &str = "SB/Content/Art/UI/Texture";
 /// How far past the walkable area the picture is kept, so the outline stays (pixels at 2048).
 const OUTLINE: usize = 6;
 
@@ -60,6 +60,7 @@ pub fn cut_out(img: &mut Rgba, radius: usize) {
     }
 }
 
+/// Read a texture named by its path under `Art/UI/Texture/`.
 fn load(store: &mut Store, usmap: &Usmap, name: &str) -> Result<Rgba> {
     let path = format!("{TEXTURES}/{name}.uasset");
     let pkg = Package::parse(store.read(&path)?)?;
@@ -80,13 +81,13 @@ fn write_png(img: &Rgba, path: &Path) -> Result<()> {
 /// Write one map picture. The full square is kept: the layer's `world_bounds` covers all of it.
 pub fn write_map(store: &mut Store, usmap: &Usmap, map_alias: &str, path: &Path) -> Result<()> {
     let Some(name) = map_texture(map_alias) else { bail!("no map picture is known for {map_alias}") };
-    let mut img = load(store, usmap, name)?;
+    let mut img = load(store, usmap, &format!("Map/{name}"))?;
     let radius = (OUTLINE * img.width as usize).div_ceil(2048);
     cut_out(&mut img, radius);
     write_png(&img, path)
 }
 
-/// Write one map icon (a texture under the map folder, e.g. `Pin/Icon_Pin_Box`) as it is.
+/// Write one icon (e.g. `Map/Pin/Icon_Pin_Box` or `Item/BodyCore`) as it is.
 pub fn write_icon(store: &mut Store, usmap: &Usmap, name: &str, path: &Path) -> Result<()> {
     write_png(&load(store, usmap, name)?, path)
 }
