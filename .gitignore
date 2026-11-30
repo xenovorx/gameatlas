@@ -1,2 +1,10 @@
 /target
 *.tmp
+
+# Game data stays on the player's PC: never commit it.
+*.usmap
+*.sav
+*.utoc
+*.ucas
+*.pak
+packs/stellar-blade/

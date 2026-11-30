@@ -1,0 +1,17 @@
+[package]
+name = "gameatlas-pack-stellar-blade"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+oozextract = "0.5.7"
+serde_json = "1.0.154"
+texture2ddecoder = "0.1.2"
+
+[dev-dependencies]
+png = "0.18.1"
