@@ -278,6 +278,9 @@ pub enum ServerMessage {
     },
     Frame { frame: TelemetryFrame },
     Waypoints { waypoints: WaypointState },
+    /// The game being played now on this PC (the newest live frame across all games), or none. Sent on connect
+    /// and when it changes, so a page showing another game can offer to switch.
+    NowPlaying { id: Option<String>, name: Option<String> },
 }
 
 #[cfg(test)]
@@ -323,6 +326,8 @@ mod tests {
         assert_eq!(serde_json::to_string(&North::NegZ).unwrap(), r#""-z""#);
         let m = ServerMessage::Hello { protocol: 1, game_id: None, now_ms: 5 };
         assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"type":"hello","protocol":1,"game_id":null,"now_ms":5}"#);
+        let m = ServerMessage::NowPlaying { id: Some("demo".into()), name: Some("Demo".into()) };
+        assert_eq!(serde_json::to_string(&m).unwrap(), r#"{"type":"now_playing","id":"demo","name":"Demo"}"#);
         let w: WaypointState = serde_json::from_str("{}").unwrap();
         assert_eq!(w.v, PROTOCOL_VERSION);
     }

@@ -7,7 +7,7 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>GameAtlas</title>
-  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="app.css">
@@ -24,6 +24,11 @@
       </button>
       <button id="back-to-link" class="chip" type="button" hidden>◀ Player</button>
       <button id="follow" class="chip on" type="button" aria-pressed="true" title="Keep the player in view">Follow</button>
+      <button id="menu-btn" class="chip" type="button" aria-haspopup="true" aria-expanded="false" title="Menu">☰</button>
+    </div>
+    <div class="row chips" id="np-row" hidden>
+      <button id="np-chip" class="chip on" type="button"></button>
+      <button id="np-dismiss" class="chip" type="button" title="Stay on this map">✕</button>
     </div>
     <div class="row chips" id="wp-row" hidden>
       <button id="wp-chip" class="chip wp" type="button"></button>
@@ -59,9 +64,15 @@
     <div id="zones-list"></div>
   </section>
 
+  <nav id="menu" hidden aria-label="Menu">
+    <a id="menu-games" class="menu-item" href="/?list">All games</a>
+    <button id="menu-phone" class="menu-item" type="button">Add a phone</button>
+  </nav>
+
   <div id="toast" role="status" hidden></div>
 
   <script src="vendor/leaflet/leaflet.js"></script>
+  <script src="/phone.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

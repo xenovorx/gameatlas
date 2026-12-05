@@ -1,0 +1,285 @@
+//! `config.toml`: one server for every game on this PC.
+//!
+//! ```toml
+//! port = 8791            # optional; also bind, packs_dir, state_dir
+//!
+//! [[game]]
+//! pack = "oot-longshot"
+//! collector = "longshot"
+//! socket = "/mnt/Data2/Games/Ports/Longshot/game"   # the game folder or the socket
+//!
+//! [[game]]
+//! pack = "stellar-blade"
+//! collector = "stellar-blade"
+//! telemetry_file = "~/.../gameatlas-telemetry.json"
+//! save_dir = "~/.../SaveGames/<Steam ID>"
+//! # slot = 1
+//! ```
+//!
+//! `collector` is one of `longshot`, `stellar-blade`, `telemetry-file`, `mock` or `none` (just the map). Every
+//! collector runs all the time: one whose game is closed just waits. Paths may start with `~/`.
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub port: Option<u16>,
+    pub bind: Option<IpAddr>,
+    pub packs_dir: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
+    #[serde(default, rename = "game")]
+    pub games: Vec<GameConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(try_from = "RawGame")]
+pub struct GameConfig {
+    /// The Map Pack's id; also the game's address (`/g/<pack>/`).
+    pub pack: String,
+    /// Load the pack from this folder instead of the packs folder.
+    pub pack_path: Option<PathBuf>,
+    pub collector: CollectorConfig,
+}
+
+/// A `[[game]]` table as written: `collector` may be left out (`none`), and a key the collector doesn't use is
+/// refused (a typo would otherwise be ignored silently).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGame {
+    pack: String,
+    pack_path: Option<PathBuf>,
+    collector: Option<String>,
+    socket: Option<PathBuf>,
+    telemetry_file: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
+    slot: Option<u8>,
+}
+
+impl TryFrom<RawGame> for GameConfig {
+    type Error = String;
+
+    fn try_from(r: RawGame) -> Result<Self, String> {
+        let kind = r.collector.as_deref().unwrap_or("none");
+        let need = |v: Option<PathBuf>, key: &str| v.ok_or_else(|| format!("game `{}`: collector `{kind}` needs `{key}`", r.pack));
+        let collector = match kind {
+            "none" => CollectorConfig::None,
+            "mock" => CollectorConfig::Mock,
+            "telemetry-file" => CollectorConfig::TelemetryFile { telemetry_file: need(r.telemetry_file.clone(), "telemetry_file")? },
+            "longshot" => CollectorConfig::Longshot { socket: r.socket.clone() },
+            "stellar-blade" => CollectorConfig::StellarBlade {
+                telemetry_file: need(r.telemetry_file.clone(), "telemetry_file")?,
+                save_dir: need(r.save_dir.clone(), "save_dir")?,
+                slot: r.slot,
+            },
+            other => {
+                return Err(format!(
+                    "game `{}`: unknown collector `{other}` (longshot, stellar-blade, telemetry-file, mock, none)",
+                    r.pack
+                ));
+            }
+        };
+        let used = |key: &str| match key {
+            "socket" => matches!(collector, CollectorConfig::Longshot { .. }),
+            "telemetry_file" => matches!(collector, CollectorConfig::TelemetryFile { .. } | CollectorConfig::StellarBlade { .. }),
+            _ => matches!(collector, CollectorConfig::StellarBlade { .. }), // save_dir, slot
+        };
+        for (key, given) in [
+            ("socket", r.socket.is_some()),
+            ("telemetry_file", r.telemetry_file.is_some()),
+            ("save_dir", r.save_dir.is_some()),
+            ("slot", r.slot.is_some()),
+        ] {
+            if given && !used(key) {
+                return Err(format!("game `{}`: collector `{kind}` has no `{key}`", r.pack));
+            }
+        }
+        Ok(Self { pack: r.pack, pack_path: r.pack_path, collector })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum CollectorConfig {
+    /// No live data: the map, pins and hand ticks only.
+    #[default]
+    None,
+    /// A fake player walking around the pack.
+    Mock,
+    /// A telemetry JSON file that a mod or script rewrites.
+    TelemetryFile { telemetry_file: PathBuf },
+    /// Longshot's control bridge: the game folder or the socket (default `./longshot.sock`).
+    Longshot {
+        socket: Option<PathBuf>,
+    },
+    /// Stellar Blade: the UE4SS mod's telemetry file and the save folder.
+    StellarBlade {
+        telemetry_file: PathBuf,
+        save_dir: PathBuf,
+        slot: Option<u8>,
+    },
+}
+
+impl CollectorConfig {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Mock => "mock",
+            Self::TelemetryFile { .. } => "telemetry-file",
+            Self::Longshot { .. } => "longshot",
+            Self::StellarBlade { .. } => "stellar-blade",
+        }
+    }
+}
+
+/// A route-safe id: letters, digits, `-`, `_`, `.` (not starting with a dot).
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('.')
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut c: Config = toml::from_str(text)?;
+        c.expand_paths();
+        c.check()?;
+        Ok(c)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("in {}", path.display()))
+    }
+
+    /// The default location: `$XDG_CONFIG_HOME/gameatlas/config.toml` (`~/.config/...`; `%APPDATA%` on Windows).
+    pub fn default_path() -> Option<PathBuf> {
+        if let Some(d) = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
+            return Some(PathBuf::from(d).join("gameatlas/config.toml"));
+        }
+        if cfg!(windows) {
+            return std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("gameatlas/config.toml"));
+        }
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        Some(if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/gameatlas/config.toml")
+        } else {
+            home.join(".config/gameatlas/config.toml")
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for g in &self.games {
+            if !valid_id(&g.pack) {
+                bail!("game pack `{}`: use letters, digits, - _ . only", g.pack);
+            }
+            if !seen.insert(g.pack.as_str()) {
+                bail!("game pack `{}` is listed twice", g.pack);
+            }
+            if let CollectorConfig::StellarBlade { slot: Some(s), .. } = g.collector
+                && s > 99
+            {
+                bail!("game `{}`: slot must be 0-99", g.pack);
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_paths(&mut self) {
+        for p in [&mut self.packs_dir, &mut self.state_dir].into_iter().flatten() {
+            *p = expand_tilde(p);
+        }
+        for g in &mut self.games {
+            if let Some(p) = &mut g.pack_path {
+                *p = expand_tilde(p);
+            }
+            match &mut g.collector {
+                CollectorConfig::TelemetryFile { telemetry_file } => *telemetry_file = expand_tilde(telemetry_file),
+                CollectorConfig::Longshot { socket: Some(s) } => *s = expand_tilde(s),
+                CollectorConfig::StellarBlade { telemetry_file, save_dir, .. } => {
+                    *telemetry_file = expand_tilde(telemetry_file);
+                    *save_dir = expand_tilde(save_dir);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `~` or `~/x` → the home folder (`$HOME`, else `%USERPROFILE%`).
+pub fn expand_tilde(p: &Path) -> PathBuf {
+    let Ok(rest) = p.strip_prefix("~") else { return p.to_path_buf() };
+    match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        Some(home) => PathBuf::from(home).join(rest),
+        None => p.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_every_collector() {
+        let c = Config::parse(
+            r#"
+            port = 8800
+            bind = "127.0.0.1"
+            packs_dir = "~/packs"
+
+            [[game]]
+            pack = "oot-longshot"
+            collector = "longshot"
+            socket = "/games/Longshot/game"
+
+            [[game]]
+            pack = "stellar-blade"
+            collector = "stellar-blade"
+            telemetry_file = "/t.json"
+            save_dir = "/saves"
+            slot = 3
+
+            [[game]]
+            pack = "demo"
+            collector = "mock"
+
+            [[game]]
+            pack = "other"
+            pack_path = "/somewhere/other"
+            collector = "telemetry-file"
+            telemetry_file = "/x.json"
+
+            [[game]]
+            pack = "browse"
+            "#,
+        )
+        .unwrap();
+        assert_eq!((c.port, c.bind.unwrap().to_string().as_str()), (Some(8800), "127.0.0.1"));
+        assert!(!c.packs_dir.unwrap().starts_with("~"));
+        let kinds: Vec<_> = c.games.iter().map(|g| g.collector.name()).collect();
+        assert_eq!(kinds, ["longshot", "stellar-blade", "mock", "telemetry-file", "none"]);
+        assert_eq!(c.games[0].collector, CollectorConfig::Longshot { socket: Some("/games/Longshot/game".into()) });
+        assert!(matches!(c.games[1].collector, CollectorConfig::StellarBlade { slot: Some(3), .. }));
+        assert_eq!(c.games[3].pack_path.as_deref(), Some(Path::new("/somewhere/other")));
+    }
+
+    #[test]
+    fn refuses_mistakes() {
+        for bad in [
+            "[[game]]\npack = \"a\"\ncollector = \"nope\"",
+            "[[game]]\npack = \"a\"\ncollector = \"stellar-blade\"\ntelemetry_file = \"/t\"", // no save_dir
+            "[[game]]\npack = \"a\"\n[[game]]\npack = \"a\"",
+            "[[game]]\npack = \"a\"\ncollector = \"mock\"\nsave_dir = \"/s\"", // not a mock setting
+            "[[game]]\npack = \"a\"\nsokcet = \"/s\"",
+            "[[game]]\npack = \"../x\"",
+            "prot = 1",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Config::parse("").unwrap().games.is_empty());
+    }
+}

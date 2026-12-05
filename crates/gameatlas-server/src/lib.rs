@@ -1,24 +1,42 @@
 //! GameAtlas HTTP + WebSocket server.
 //!
+//! One server serves every game on the PC ([`games::hub_router`]):
+//!
 //! | Route | What |
 //! |---|---|
-//! | `GET /` and other paths | the embedded web UI (`web/`) |
+//! | `GET /` | the game list (`web/games.html`): opens the game played now, or the last one picked |
+//! | `GET /api/games` | the games, the one played now first, and the address phones open (`url`) |
+//! | `GET /qr.svg` | a QR code of that address ("Add a phone") |
+//! | `/g/<id>/…` | one game: the routes below |
+//! | other paths | the embedded web UI files (`web/`) |
+//!
+//! Each game's routes ([`router`]), relative to `/g/<id>/`:
+//!
+//! | Route | What |
+//! |---|---|
+//! | `GET /` and other paths | the map page (`web/index.html`) and its files |
 //! | `GET /api/packs` | packs found (`id`, `name`, `game_id`) |
 //! | `GET /api/pack` | the active pack: manifest + markers |
 //! | `GET /api/state` | latest frame + waypoints |
 //! | `GET /api/packs/{id}/assets/{*path}` | a pack's image layers and other files |
-//! | `GET /ws` | WebSocket: `hello`, then `frame` / `waypoints` messages as they change |
+//! | `GET /ws` | WebSocket: `hello`, then `frame` / `waypoints` / `now_playing` messages as they change |
 //! | `POST /api/waypoints` | replace one slot's waypoints, pins and hand ticks (`rev` must match; `?force=true` skips that) |
 //!
 //! The waypoints shown (and broadcast) follow the save slot of the latest frame: when the game reports another
 //! slot, [`spawn_slot_follower`] loads that slot's `waypoints.json`.
 
+pub mod config;
+pub mod games;
+
+pub use config::{CollectorConfig, Config, GameConfig};
+pub use games::{Games, hub_router};
+
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, State, WebSocketUpgrade, ws},
+    extract::{DefaultBodyLimit, OriginalUri, Path, State, WebSocketUpgrade, ws},
     http::{HeaderValue, StatusCode, Uri, header},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use gameatlas_core::{Hub, Pack, WaypointStore};
@@ -26,7 +44,7 @@ use gameatlas_protocol::{PROTOCOL_VERSION, Pin, ServerMessage, WaypointState};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 #[derive(RustEmbed)]
 #[folder = "../../web/"]
@@ -48,11 +66,26 @@ pub struct AppState {
     pub store: Option<WaypointStore>,
     /// Serialises waypoint writes and slot switches (read-modify-write of `rev`).
     pub write_lock: Arc<Mutex<()>>,
+    /// The game played now on this PC, shared by every game ([`Games`] keeps it up to date).
+    pub now_playing: Arc<watch::Sender<Option<NowPlaying>>>,
+}
+
+/// The game played now: its id (address `/g/<id>/`) and name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NowPlaying {
+    pub id: String,
+    pub name: String,
 }
 
 impl AppState {
     pub fn new(hub: Hub, packs: Vec<Pack>, active: Option<usize>, store: Option<WaypointStore>) -> Self {
-        Self { hub, packs: Arc::new(packs), active, store, write_lock: Arc::new(Mutex::new(())) }
+        Self::with_packs(hub, Arc::new(packs), active, store)
+    }
+
+    /// The same, sharing one pack list between games.
+    pub fn with_packs(hub: Hub, packs: Arc<Vec<Pack>>, active: Option<usize>, store: Option<WaypointStore>) -> Self {
+        let now_playing = Arc::new(watch::channel(None).0);
+        Self { hub, packs, active, store, write_lock: Arc::new(Mutex::new(())), now_playing }
     }
 
     fn active_pack(&self) -> Option<&Pack> {
@@ -249,9 +282,15 @@ fn to_msg(m: &ServerMessage) -> ws::Message {
     ws::Message::Text(serde_json::to_string(m).unwrap_or_default().into())
 }
 
+fn now_playing_msg(np: Option<NowPlaying>) -> ws::Message {
+    let (id, name) = np.map(|n| (n.id, n.name)).unzip();
+    to_msg(&ServerMessage::NowPlaying { id, name })
+}
+
 async fn ws_session(mut socket: ws::WebSocket, st: AppState) {
     let mut frames = st.hub.subscribe_frames();
     let mut waypoints = st.hub.subscribe_waypoints();
+    let mut playing = st.now_playing.subscribe();
     let game_id = st.active_pack().map(|p| p.bundle.manifest.game_id.clone());
 
     let mut hello = vec![to_msg(&ServerMessage::Hello { protocol: PROTOCOL_VERSION, game_id, now_ms: gameatlas_core::now_ms() })];
@@ -259,6 +298,7 @@ async fn ws_session(mut socket: ws::WebSocket, st: AppState) {
         hello.push(to_msg(&ServerMessage::Frame { frame: f }));
     }
     hello.push(to_msg(&ServerMessage::Waypoints { waypoints: waypoints.borrow_and_update().clone() }));
+    hello.push(now_playing_msg(playing.borrow_and_update().clone()));
     for m in hello {
         if socket.send(m).await.is_err() {
             return;
@@ -278,6 +318,10 @@ async fn ws_session(mut socket: ws::WebSocket, st: AppState) {
                 if r.is_err() { return; }
                 to_msg(&ServerMessage::Waypoints { waypoints: waypoints.borrow_and_update().clone() })
             }
+            r = playing.changed() => {
+                if r.is_err() { return; }
+                now_playing_msg(playing.borrow_and_update().clone())
+            }
             incoming = socket.recv() => match incoming {
                 // Clients only listen; pings are answered by axum.
                 Some(Ok(ws::Message::Close(_))) | None | Some(Err(_)) => return,
@@ -290,12 +334,21 @@ async fn ws_session(mut socket: ws::WebSocket, st: AppState) {
     }
 }
 
-async fn web_asset(uri: Uri) -> Response {
+async fn web_asset(OriginalUri(original): OriginalUri, uri: Uri) -> Response {
+    // `/g/<id>` without the slash: the page's relative links (`api/pack`, `ws`) need it.
+    if uri.path() == "/" && !original.path().ends_with('/') {
+        return Redirect::permanent(&format!("{}/", original.path())).into_response();
+    }
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() || path.ends_with('/') { format!("{path}index.html") } else { path.to_string() };
-    match WebAssets::get(&path) {
+    web_file(&path)
+}
+
+/// One embedded `web/` file.
+fn web_file(path: &str) -> Response {
+    match WebAssets::get(path) {
         Some(file) => {
-            let mime = mime_guess::from_path(&path).first_or_octet_stream();
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
             let cache = if path.starts_with("vendor/") { "public, max-age=86400" } else { "no-cache" };
             Response::builder()
                 .header(header::CONTENT_TYPE, mime.as_ref())
@@ -498,6 +551,7 @@ mod tests {
         assert_eq!(hello["type"], "hello");
         assert!(hello["now_ms"].as_u64().unwrap() > 0);
         assert_eq!(next().await["type"], "waypoints");
+        assert_eq!(next().await["type"], "now_playing");
         hub.publish(serde_json::from_str(r#"{"game_id":"demo","ts_ms":42}"#).unwrap());
         let f = next().await;
         assert_eq!(f["type"], "frame");

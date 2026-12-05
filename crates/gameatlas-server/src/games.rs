@@ -1,0 +1,510 @@
+//! Every game on this PC behind one address: one hub and collector per game, each game's page under
+//! `/g/<id>/`, the game list at `/`, and which game is being played now.
+
+use crate::config::{CollectorConfig, GameConfig, valid_id};
+use crate::{AppState, NowPlaying, router, spawn_slot_follower};
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use gameatlas_core::{
+    FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, Pack, SaveRules, StellarBladeCollector,
+    WaypointStore, load_pack, longshot, now_ms, spawn_collector,
+};
+use gameatlas_protocol::Source;
+use serde::Serialize;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// A game counts as played while its last live frame is at most this old.
+pub const LIVE_FOR_MS: u64 = 10_000;
+
+pub struct Game {
+    /// The pack id: the game's address (`/g/<id>/`).
+    pub id: String,
+    pub name: String,
+    pub collector: &'static str,
+    pub state: AppState,
+}
+
+#[derive(Clone)]
+pub struct Games {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    games: Vec<Game>,
+    /// The address phones open (`http://<LAN IP>:<port>/`).
+    url: String,
+    qr_svg: String,
+    live_for_ms: u64,
+    now_playing: Arc<watch::Sender<Option<NowPlaying>>>,
+}
+
+impl Games {
+    /// Set up one hub per game (its pack from `packs`, or from the game's `pack_path`), start every collector,
+    /// the slot followers and the now-playing tracker.
+    pub fn start(configs: &[GameConfig], packs: Vec<Pack>, store: Option<WaypointStore>, url: String) -> Result<Self> {
+        Self::start_with(configs, packs, store, url, LIVE_FOR_MS)
+    }
+
+    /// [`Games::start`] with another live window (tests).
+    pub fn start_with(
+        configs: &[GameConfig],
+        mut packs: Vec<Pack>,
+        store: Option<WaypointStore>,
+        url: String,
+        live_for_ms: u64,
+    ) -> Result<Self> {
+        for c in configs {
+            if let Some(dir) = &c.pack_path {
+                let p = load_pack(dir).with_context(|| format!("loading pack {}", dir.display()))?;
+                if p.id() != c.pack {
+                    anyhow::bail!("{} holds pack `{}`, not `{}`", dir.display(), p.id(), c.pack);
+                }
+                packs.retain(|q| q.id() != c.pack);
+                packs.push(p);
+            }
+        }
+        let packs = Arc::new(packs);
+        let now_playing = Arc::new(watch::channel(None).0);
+        let mut games = Vec::new();
+        for c in configs {
+            let active = packs.iter().position(|p| p.id() == c.pack);
+            let pack = active.map(|i| &packs[i]);
+            if pack.is_none() {
+                tracing::warn!("game {}: no pack `{}` found, its page will have no map", c.pack, c.pack);
+            }
+            let game_id = pack.map(|p| p.bundle.manifest.game_id.clone()).unwrap_or_else(|| c.pack.clone());
+            let initial = match &store {
+                Some(s) => s.load(&game_id, None).unwrap_or_else(|e| {
+                    tracing::warn!("{e:#}");
+                    Default::default()
+                }),
+                None => Default::default(),
+            };
+            let initial = gameatlas_protocol::WaypointState { game_id: game_id.clone(), ..initial };
+            let hub = Hub::new(initial);
+            spawn_game_collector(&c.collector, pack, &hub)?;
+            let mut state = AppState::with_packs(hub, packs.clone(), active, store.clone());
+            state.now_playing = now_playing.clone();
+            spawn_slot_follower(state.clone());
+            let name = pack.map(|p| p.bundle.manifest.name.clone()).unwrap_or_else(|| c.pack.clone());
+            tracing::info!("game {} ({name}): collector {}", c.pack, c.collector.name());
+            games.push(Game { id: c.pack.clone(), name, collector: c.collector.name(), state });
+        }
+        let qr_svg = qr_svg(&url);
+        let me = Self { inner: Arc::new(Inner { games, url, qr_svg, live_for_ms, now_playing }) };
+        spawn_now_playing(me.clone());
+        Ok(me)
+    }
+
+    pub fn list(&self) -> &[Game] {
+        &self.inner.games
+    }
+
+    pub fn url(&self) -> &str {
+        &self.inner.url
+    }
+
+    /// The game being played now, as last worked out by the tracker.
+    pub fn now_playing(&self) -> Option<NowPlaying> {
+        self.inner.now_playing.borrow().clone()
+    }
+
+    /// When each game last sent a live frame (this PC's clock, ms).
+    fn live_times(&self) -> Vec<Option<u64>> {
+        self.inner.games.iter().map(|g| live_time(&g.state.hub)).collect()
+    }
+
+    fn recompute(&self) {
+        let now = now_ms();
+        let times = self.live_times();
+        let current = self.now_playing().and_then(|np| self.inner.games.iter().position(|g| g.id == np.id));
+        let next = pick_now_playing(current, &times, now, self.inner.live_for_ms)
+            .map(|i| NowPlaying { id: self.inner.games[i].id.clone(), name: self.inner.games[i].name.clone() });
+        self.inner.now_playing.send_if_modified(|np| {
+            if *np == next {
+                return false;
+            }
+            match &next {
+                Some(n) => tracing::info!("now playing: {} ({})", n.id, n.name),
+                None => tracing::info!("now playing: nothing"),
+            }
+            *np = next;
+            true
+        });
+    }
+}
+
+/// When the hub's latest frame was sampled, if it was live (not a save read). The sample time never counts later
+/// than when it arrived, so a clock ahead or a file from yesterday can't make a game look played.
+fn live_time(hub: &Hub) -> Option<u64> {
+    let f = hub.latest()?;
+    if f.source == Source::SaveWatcher {
+        return None;
+    }
+    let arrived = hub.published_ms();
+    Some(if f.ts_ms > 0 { f.ts_ms.min(arrived) } else { arrived })
+}
+
+/// The game played now: the one shown stays while it is live (two games sending at once don't flip back and
+/// forth), else the newest live one, else none.
+pub fn pick_now_playing(current: Option<usize>, times: &[Option<u64>], now: u64, live_for_ms: u64) -> Option<usize> {
+    let live = |i: usize| times.get(i).copied().flatten().filter(|t| now.saturating_sub(*t) <= live_for_ms);
+    if let Some(c) = current
+        && live(c).is_some()
+    {
+        return Some(c);
+    }
+    (0..times.len()).filter_map(|i| live(i).map(|t| (t, i))).max_by_key(|&(t, i)| (t, std::cmp::Reverse(i))).map(|(_, i)| i)
+}
+
+fn spawn_now_playing(games: Games) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // Frames come in many times a second; a check every half second is plenty and also notices a game going quiet.
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if Arc::strong_count(&games.inner) == 1 {
+                return; // the server is gone
+            }
+            games.recompute();
+        }
+    })
+}
+
+fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub) -> Result<()> {
+    let id = pack.map(|p| p.id().to_string()).unwrap_or_default();
+    match c {
+        CollectorConfig::None => {}
+        CollectorConfig::Mock => {
+            let Some(p) = pack else { anyhow::bail!("a mock collector needs a pack") };
+            spawn_collector(MockCollector::new(p.bundle.clone()), hub.clone());
+        }
+        CollectorConfig::TelemetryFile { telemetry_file } => {
+            spawn_collector(FileWatcherCollector::new(telemetry_file), hub.clone());
+        }
+        CollectorConfig::Longshot { socket } => {
+            let socket = longshot::socket_path(socket.as_deref().filter(|s| !s.as_os_str().is_empty()));
+            let rules = match pack {
+                Some(p) => LongshotRules::load(&p.dir)?.unwrap_or_default(),
+                None => {
+                    tracing::warn!("no {} pack: the map stays empty (build one with gameatlas-pack-oot-longshot)", longshot::GAME_ID);
+                    LongshotRules::default()
+                }
+            };
+            let north = pack.map(|p| p.bundle.manifest.north).unwrap_or_default();
+            spawn_collector(LongshotCollector::new(socket, rules, north), hub.clone());
+        }
+        CollectorConfig::StellarBlade { telemetry_file, save_dir, slot } => {
+            let rules = match pack {
+                Some(p) => SaveRules::load(&p.dir)?.unwrap_or_else(|| {
+                    tracing::warn!("{id}: the pack has no save_rules.toml: only items and cans will show as done");
+                    Default::default()
+                }),
+                None => SaveRules::default(),
+            };
+            spawn_collector(StellarBladeCollector::new(telemetry_file, save_dir, *slot).with_rules(rules), hub.clone());
+        }
+    }
+    Ok(())
+}
+
+fn qr_svg(url: &str) -> String {
+    use qrcode::{QrCode, render::svg};
+    match QrCode::new(url.as_bytes()) {
+        Ok(code) => code
+            .render::<svg::Color>()
+            .min_dimensions(320, 320)
+            .dark_color(svg::Color("#000000"))
+            .light_color(svg::Color("#ffffff"))
+            .quiet_zone(true)
+            .build(),
+        Err(e) => {
+            tracing::warn!("QR code: {e}");
+            String::new()
+        }
+    }
+}
+
+/// The whole server: `/` the game list, `/api/games`, `/qr.svg`, and each game under `/g/<id>/`.
+pub fn hub_router(games: Games) -> Router {
+    let mut r = Router::new()
+        .route("/", get(games_page))
+        .route("/api/games", get(list_games))
+        .route("/qr.svg", get(qr))
+        .with_state(games.clone());
+    for g in games.list() {
+        debug_assert!(valid_id(&g.id));
+        // `nest` doesn't match the bare `/g/<id>/` (an empty tail), so the page gets its own route.
+        r = r
+            .route(&format!("/g/{}/", g.id), get(|| async { crate::web_file("index.html") }))
+            .nest(&format!("/g/{}", g.id), router(g.state.clone()));
+    }
+    r.fallback(get(crate::web_asset))
+}
+
+async fn games_page() -> Response {
+    crate::web_file("games.html")
+}
+
+async fn qr(State(games): State<Games>) -> Response {
+    if games.inner.qr_svg.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-cache")], Body::from(games.inner.qr_svg.clone()))
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct GameInfo<'a> {
+    id: &'a str,
+    name: &'a str,
+    game_id: Option<&'a str>,
+    collector: &'a str,
+    has_pack: bool,
+    /// Sending live frames now.
+    live: bool,
+    /// When it last sent a live frame (server clock, ms).
+    last_live_ms: Option<u64>,
+}
+
+/// The games, the one played now first, then by when each was last played, then in config order.
+async fn list_games(State(games): State<Games>) -> impl IntoResponse {
+    let now = now_ms();
+    let times = games.live_times();
+    let playing = games.now_playing().map(|n| n.id);
+    let mut list: Vec<(usize, GameInfo)> = games
+        .list()
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let pack = g.state.active.and_then(|a| g.state.packs.get(a));
+            let t = times[i];
+            (
+                i,
+                GameInfo {
+                    id: &g.id,
+                    name: &g.name,
+                    game_id: pack.map(|p| p.bundle.manifest.game_id.as_str()),
+                    collector: g.collector,
+                    has_pack: pack.is_some(),
+                    live: t.is_some_and(|t| now.saturating_sub(t) <= games.inner.live_for_ms),
+                    last_live_ms: t,
+                },
+            )
+        })
+        .collect();
+    list.sort_by_key(|(i, g)| (playing.as_deref() != Some(g.id), std::cmp::Reverse(g.last_live_ms), *i));
+    let list: Vec<GameInfo> = list.into_iter().map(|(_, g)| g).collect();
+    Json(serde_json::json!({ "url": games.url(), "now_ms": now, "now_playing": playing, "games": list }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_playing_sticks_while_live_then_moves_to_the_newest() {
+        let w = 1000;
+        // Nothing sent yet, or only long ago.
+        assert_eq!(pick_now_playing(None, &[None, Some(1)], 10_000, w), None);
+        // The newest live one.
+        assert_eq!(pick_now_playing(None, &[Some(9_500), Some(9_900)], 10_000, w), Some(1));
+        // The current one stays while live, even if another is newer.
+        assert_eq!(pick_now_playing(Some(0), &[Some(9_500), Some(9_900)], 10_000, w), Some(0));
+        // Once it goes quiet, the other takes over.
+        assert_eq!(pick_now_playing(Some(0), &[Some(8_000), Some(9_900)], 10_000, w), Some(1));
+        // Same time: the first in the config wins.
+        assert_eq!(pick_now_playing(None, &[Some(9_900), Some(9_900)], 10_000, w), Some(0));
+    }
+
+    use crate::config::Config;
+    use axum::http::Request;
+    use futures_util::StreamExt;
+    use gameatlas_core::discover_packs;
+    use gameatlas_protocol::TelemetryFrame;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    /// A packs folder holding the demo pack twice: `demo` and `demo2` (its own game id).
+    fn two_packs() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let demo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/demo");
+        for (id, name) in [("demo", "Demo one"), ("demo2", "Demo two")] {
+            let to = dir.path().join(id);
+            std::fs::create_dir_all(to.join("layers")).unwrap();
+            for f in std::fs::read_dir(demo.join("layers")).unwrap() {
+                let f = f.unwrap();
+                std::fs::copy(f.path(), to.join("layers").join(f.file_name())).unwrap();
+            }
+            std::fs::copy(demo.join("markers.json"), to.join("markers.json")).unwrap();
+            let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(demo.join("manifest.json")).unwrap()).unwrap();
+            m["id"] = id.into();
+            m["game_id"] = id.into();
+            m["name"] = name.into();
+            std::fs::write(to.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        }
+        dir
+    }
+
+    fn start(packs: &std::path::Path, toml: &str, live_for_ms: u64) -> Games {
+        let cfg = Config::parse(toml).unwrap();
+        let store = WaypointStore::new(packs.join("state"));
+        Games::start_with(&cfg.games, discover_packs(packs).unwrap(), Some(store), "http://192.0.2.7:8791/".into(), live_for_ms)
+            .unwrap()
+    }
+
+    async fn get(app: &Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+        let res = app.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+        let (parts, body) = res.into_parts();
+        (parts.status, parts.headers, body.collect().await.unwrap().to_bytes().to_vec())
+    }
+
+    async fn get_json(app: &Router, uri: &str) -> serde_json::Value {
+        let (s, _, body) = get(app, uri).await;
+        assert_eq!(s, StatusCode::OK, "{uri}");
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Wait (up to 3 s) until `f` holds.
+    async fn until(mut f: impl AsyncFnMut() -> bool) {
+        for _ in 0..60 {
+            if f().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out");
+    }
+
+    #[tokio::test]
+    async fn two_mock_games_at_once() {
+        let packs = two_packs();
+        let games = start(packs.path(), "[[game]]\npack = \"demo\"\ncollector = \"mock\"\n[[game]]\npack = \"demo2\"\ncollector = \"mock\"", LIVE_FOR_MS);
+        let app = hub_router(games.clone());
+
+        // Each game's page and API under its own address, each fed by its own collector.
+        for id in ["demo", "demo2"] {
+            let (s, _, body) = get(&app, &format!("/g/{id}/")).await;
+            assert_eq!(s, StatusCode::OK);
+            assert!(String::from_utf8_lossy(&body).contains("id=\"map\""));
+            assert_eq!(get_json(&app, &format!("/g/{id}/api/pack")).await["manifest"]["id"], id);
+            let uri = format!("/g/{id}/api/state");
+            until(async || get_json(&app, &uri).await["frame"]["game_id"] == id).await;
+            assert_eq!(get_json(&app, &uri).await["waypoints"]["game_id"], id);
+            let (s, _, _) = get(&app, &format!("/g/{id}/api/packs/{id}/assets/layers/tower-1f.svg")).await;
+            assert_eq!(s, StatusCode::OK);
+        }
+        // Without the slash: sent to the slash, so the page's relative links work.
+        let (s, h, _) = get(&app, "/g/demo2").await;
+        assert_eq!((s, h[header::LOCATION].to_str().unwrap()), (StatusCode::PERMANENT_REDIRECT, "/g/demo2/"));
+        assert_eq!(get(&app, "/g/nope/").await.0, StatusCode::NOT_FOUND);
+
+        // The list: both, one of them playing now and first.
+        until(async || !get_json(&app, "/api/games").await["now_playing"].is_null()).await;
+        let list = get_json(&app, "/api/games").await;
+        assert_eq!(list["url"], "http://192.0.2.7:8791/");
+        let g = list["games"].as_array().unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0]["id"], list["now_playing"]);
+        assert!(g.iter().all(|g| g["live"] == true && g["has_pack"] == true && g["collector"] == "mock"));
+
+        // The root page, the shared web files, and the QR of the address.
+        let (s, _, body) = get(&app, "/").await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("games.js"));
+        assert_eq!(get(&app, "/app.css").await.0, StatusCode::OK);
+        let (s, h, body) = get(&app, "/qr.svg").await;
+        assert_eq!((s, h[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "image/svg+xml"));
+        assert!(String::from_utf8_lossy(&body).contains("<svg"));
+    }
+
+    fn frame(game: &str, source: &str) -> TelemetryFrame {
+        serde_json::from_value(serde_json::json!({
+            "game_id": game, "source": source, "ts_ms": now_ms(),
+            "location": {"scene_id": "meadow", "coords": [0.0, 0.0, 0.0]}
+        }))
+        .unwrap()
+    }
+
+    /// The page of one game hears when another game starts being played, and the list puts it first.
+    #[tokio::test]
+    async fn now_playing_follows_the_game_being_played() {
+        let packs = two_packs();
+        let games = start(packs.path(), "[[game]]\npack = \"demo\"\n[[game]]\npack = \"demo2\"", 400);
+        let (a, b) = (games.list()[0].state.hub.clone(), games.list()[1].state.hub.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = hub_router(games.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Connected to demo2's page; nothing played yet.
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/g/demo2/ws")).await.unwrap();
+        let mut now_playing = async || -> serde_json::Value {
+            loop {
+                let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+                let v: serde_json::Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+                if v["type"] == "now_playing" {
+                    return v;
+                }
+            }
+        };
+        assert!(now_playing().await["id"].is_null());
+
+        // A save read is not playing.
+        a.publish(frame("demo", "save_watcher"));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(games.now_playing().is_none());
+
+        // demo is played: demo2's page is told.
+        a.publish(frame("demo", "file"));
+        let m = now_playing().await;
+        assert_eq!((m["id"].as_str(), m["name"].as_str()), (Some("demo"), Some("Demo one")));
+
+        // demo2 starts while demo still sends: demo stays (no flip-flopping)...
+        let feed = |hub: Hub, game: &'static str| {
+            tokio::spawn(async move {
+                for _ in 0..40 {
+                    hub.publish(frame(game, "mod_bridge"));
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+        let fa = feed(a.clone(), "demo");
+        let fb = feed(b.clone(), "demo2");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(games.now_playing().unwrap().id, "demo");
+        // ...until demo goes quiet; then demo2 is playing, and first in the list.
+        fa.abort();
+        let m = now_playing().await;
+        assert_eq!(m["id"], "demo2");
+        let list = get_json(&hub_router(games.clone()), "/api/games").await;
+        assert_eq!((list["games"][0]["id"].as_str(), list["games"][1]["id"].as_str()), (Some("demo2"), Some("demo")));
+        // Both quiet: nothing playing; the list still puts the last played first.
+        fb.await.unwrap();
+        assert!(now_playing().await["id"].is_null());
+        let list = get_json(&hub_router(games.clone()), "/api/games").await;
+        assert_eq!(list["games"][0]["id"], "demo2");
+        assert_eq!(list["games"][0]["live"], false);
+    }
+
+    #[tokio::test]
+    async fn a_game_without_its_pack_still_runs() {
+        let packs = two_packs();
+        let games = start(packs.path(), "[[game]]\npack = \"missing\"", LIVE_FOR_MS);
+        let app = hub_router(games);
+        assert_eq!(get(&app, "/g/missing/api/pack").await.0, StatusCode::NOT_FOUND);
+        let list = get_json(&app, "/api/games").await;
+        assert_eq!((list["games"][0]["name"].as_str(), list["games"][0]["has_pack"].as_bool()), (Some("missing"), Some(false)));
+    }
+}
+

@@ -17,7 +17,42 @@ cargo test
 
 It prints the LAN address and a QR code; open it on your phone (same Wi-Fi). Options:
 `--port` (default 8791), `--bind` (default 0.0.0.0; `127.0.0.1` keeps it on this PC),
-`--packs-dir`, `--pack-path`, `--pack <id>`, `--state-dir`, `--no-qr`.
+`--packs-dir`, `--pack-path`, `--pack <id>`, `--state-dir`, `--no-qr`, `--config <file>`.
+
+### Every game behind one address
+
+One server serves every game on the PC. List them in `~/.config/gameatlas/config.toml` (or pass `--config`):
+
+```toml
+port = 8791                      # optional, as are bind, packs_dir, state_dir
+
+[[game]]
+pack = "oot-longshot"
+collector = "longshot"
+socket = "/path/to/Longshot/game"   # the game folder or the socket
+
+[[game]]
+pack = "stellar-blade"
+collector = "stellar-blade"
+telemetry_file = "~/path/to/gameatlas-telemetry.json"
+save_dir = "~/path/to/SaveGames/<Steam ID>"
+# slot = 1
+
+[[game]]
+pack = "my-game"
+collector = "telemetry-file"     # or "mock", or leave it out for the map only
+telemetry_file = "/path/to/telemetry.json"
+```
+
+Every collector runs all the time; one whose game is closed just waits. Each game lives at `/g/<pack>/`.
+`/` opens the game being played now (the newest live frame), else the one opened last on that device;
+`/?list` shows the list. When another game starts, its page offers "Now playing: X · switch" (it never
+jumps by itself). The menu (☰) has **All games** and **Add a phone**: a full-screen QR code of the address,
+so a phone already connected (or `http://localhost:8791/` on the PC) can add the next one.
+
+The single-game flags (`--mock`, `--longshot`, `--stellar-blade`, `--telemetry-file`, `--pack`, `--pack-path`)
+still work: they make a one-game setup and don't read the config file. With neither, every pack found is
+listed without live data.
 
 ## Longshot (Ocarina of Time recompilation)
 
@@ -85,11 +120,20 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 
 | Route | What |
 |---|---|
-| `GET /api/pack` | Active pack: `{manifest, markers}` |
+| `GET /` | Game list (`web/games.html`) |
+| `GET /api/games` | `{url, now_ms, now_playing, games: [{id, name, game_id, collector, has_pack, live, last_live_ms}]}`, the one played now first |
+| `GET /qr.svg` | QR code of `url` |
+
+Each game's routes, under `/g/<id>/`:
+
+| Route | What |
+|---|---|
+| `GET /` | The map page |
+| `GET /api/pack` | The game's pack: `{manifest, markers}` |
 | `GET /api/packs` | Packs found |
 | `GET /api/state` | `{frame, waypoints}` |
 | `GET /api/packs/{id}/assets/{path}` | Pack images |
-| `GET /ws` | WebSocket: `{"type":"hello",…,"now_ms":…}` (the server's clock), then `frame` / `waypoints` messages |
+| `GET /ws` | WebSocket: `{"type":"hello",…,"now_ms":…}` (the server's clock), then `frame` / `waypoints` / `now_playing` (`{id, name}` of the game played now on this PC, or nulls) messages |
 | `POST /api/waypoints` | Replace one slot's `WaypointState` (pins, `active_waypoint`, `found`); `rev` must match the saved one (else 409 with the current state; `?force=true` skips the check). Saved to `<state-dir>/<game>/<slot>/waypoints.json` |
 
 ## Telemetry file
