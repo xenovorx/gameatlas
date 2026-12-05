@@ -9,6 +9,7 @@ pub mod pack;
 pub mod stellar_blade;
 pub mod stellar_blade_save;
 pub mod waypoints;
+pub mod wwhd;
 
 pub use collector::{Collector, FileWatcherCollector, MockCollector, spawn_collector};
 pub use hub::Hub;
@@ -17,6 +18,7 @@ pub use pack::{Pack, discover_packs, load_pack};
 pub use stellar_blade::StellarBladeCollector;
 pub use stellar_blade_save::SaveRules;
 pub use waypoints::WaypointStore;
+pub use wwhd::WwhdCollector;
 
 /// Unix time now, in milliseconds.
 pub fn now_ms() -> u64 {

@@ -15,6 +15,7 @@ futures-util = "0.3.34"
 gameatlas-core = { version = "0.1.0", path = "../gameatlas-core" }
 gameatlas-protocol = { version = "0.1.0", path = "../gameatlas-protocol" }
 mime_guess = "2.0.5"
+png = "0.18.1"
 qrcode = "0.15.0"
 rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }

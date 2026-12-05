@@ -14,9 +14,15 @@
 //! telemetry_file = "~/.../gameatlas-telemetry.json"
 //! save_dir = "~/.../SaveGames/<Steam ID>"
 //! # slot = 1
+//!
+//! [[game]]
+//! pack = "wwhd"
+//! collector = "wwhd"
+//! port_dir = "~/Games/ZeldaWWHDRecomp"   # a portable port folder, or `live` + `save` (AppImage installs)
+//! # qr = false                           # don't write the in-game QR (Phone Map QR mod)
 //! ```
 //!
-//! `collector` is one of `longshot`, `stellar-blade`, `telemetry-file`, `mock` or `none` (just the map). Every
+//! `collector` is one of `longshot`, `stellar-blade`, `wwhd`, `telemetry-file`, `mock` or `none` (just the map). Every
 //! collector runs all the time: one whose game is closed just waits. Paths may start with `~/`.
 
 use anyhow::{Context, Result, bail};
@@ -57,6 +63,10 @@ struct RawGame {
     telemetry_file: Option<PathBuf>,
     save_dir: Option<PathBuf>,
     slot: Option<u8>,
+    port_dir: Option<PathBuf>,
+    live: Option<PathBuf>,
+    save: Option<PathBuf>,
+    qr: Option<bool>,
 }
 
 impl TryFrom<RawGame> for GameConfig {
@@ -75,9 +85,17 @@ impl TryFrom<RawGame> for GameConfig {
                 save_dir: need(r.save_dir.clone(), "save_dir")?,
                 slot: r.slot,
             },
+            "wwhd" => {
+                let (live, save) = match (&r.port_dir, &r.live, &r.save) {
+                    (Some(dir), None, None) => gameatlas_core::wwhd::port_paths(dir),
+                    (None, Some(l), Some(s)) => (l.clone(), s.clone()),
+                    _ => return Err(format!("game `{}`: collector `wwhd` needs `port_dir`, or `live` and `save`", r.pack)),
+                };
+                CollectorConfig::Wwhd { live, save, slot: r.slot, qr: r.qr.unwrap_or(true) }
+            }
             other => {
                 return Err(format!(
-                    "game `{}`: unknown collector `{other}` (longshot, stellar-blade, telemetry-file, mock, none)",
+                    "game `{}`: unknown collector `{other}` (longshot, stellar-blade, wwhd, telemetry-file, mock, none)",
                     r.pack
                 ));
             }
@@ -85,13 +103,19 @@ impl TryFrom<RawGame> for GameConfig {
         let used = |key: &str| match key {
             "socket" => matches!(collector, CollectorConfig::Longshot { .. }),
             "telemetry_file" => matches!(collector, CollectorConfig::TelemetryFile { .. } | CollectorConfig::StellarBlade { .. }),
-            _ => matches!(collector, CollectorConfig::StellarBlade { .. }), // save_dir, slot
+            "slot" => matches!(collector, CollectorConfig::StellarBlade { .. } | CollectorConfig::Wwhd { .. }),
+            "port_dir" | "live" | "save" | "qr" => matches!(collector, CollectorConfig::Wwhd { .. }),
+            _ => matches!(collector, CollectorConfig::StellarBlade { .. }), // save_dir
         };
         for (key, given) in [
             ("socket", r.socket.is_some()),
             ("telemetry_file", r.telemetry_file.is_some()),
             ("save_dir", r.save_dir.is_some()),
             ("slot", r.slot.is_some()),
+            ("port_dir", r.port_dir.is_some()),
+            ("live", r.live.is_some()),
+            ("save", r.save.is_some()),
+            ("qr", r.qr.is_some()),
         ] {
             if given && !used(key) {
                 return Err(format!("game `{}`: collector `{kind}` has no `{key}`", r.pack));
@@ -120,6 +144,9 @@ pub enum CollectorConfig {
         save_dir: PathBuf,
         slot: Option<u8>,
     },
+    /// The Wind Waker HD recomp: the Phone Map QR mod's `live.bin` and the save (`cking.sav`); `qr` also writes
+    /// the in-game QR for this server's address.
+    Wwhd { live: PathBuf, save: PathBuf, slot: Option<u8>, qr: bool },
 }
 
 impl CollectorConfig {
@@ -130,6 +157,7 @@ impl CollectorConfig {
             Self::TelemetryFile { .. } => "telemetry-file",
             Self::Longshot { .. } => "longshot",
             Self::StellarBlade { .. } => "stellar-blade",
+            Self::Wwhd { .. } => "wwhd",
         }
     }
 }
@@ -185,6 +213,11 @@ impl Config {
             {
                 bail!("game `{}`: slot must be 0-99", g.pack);
             }
+            if let CollectorConfig::Wwhd { slot: Some(s), .. } = g.collector
+                && s > 2
+            {
+                bail!("game `{}`: the Wind Waker HD slot (Quest Log) must be 0-2", g.pack);
+            }
         }
         Ok(())
     }
@@ -203,6 +236,10 @@ impl Config {
                 CollectorConfig::StellarBlade { telemetry_file, save_dir, .. } => {
                     *telemetry_file = expand_tilde(telemetry_file);
                     *save_dir = expand_tilde(save_dir);
+                }
+                CollectorConfig::Wwhd { live, save, .. } => {
+                    *live = expand_tilde(live);
+                    *save = expand_tilde(save);
                 }
                 _ => {}
             }
@@ -255,16 +292,35 @@ mod tests {
 
             [[game]]
             pack = "browse"
+
+            [[game]]
+            pack = "wwhd"
+            collector = "wwhd"
+            port_dir = "/ports/ZeldaWWHDRecomp"
+            slot = 1
+
+            [[game]]
+            pack = "wwhd-appimage"
+            collector = "wwhd"
+            live = "/cfg/live.bin"
+            save = "/save/cking.sav"
+            qr = false
             "#,
         )
         .unwrap();
         assert_eq!((c.port, c.bind.unwrap().to_string().as_str()), (Some(8800), "127.0.0.1"));
         assert!(!c.packs_dir.unwrap().starts_with("~"));
         let kinds: Vec<_> = c.games.iter().map(|g| g.collector.name()).collect();
-        assert_eq!(kinds, ["longshot", "stellar-blade", "mock", "telemetry-file", "none"]);
+        assert_eq!(kinds, ["longshot", "stellar-blade", "mock", "telemetry-file", "none", "wwhd", "wwhd"]);
         assert_eq!(c.games[0].collector, CollectorConfig::Longshot { socket: Some("/games/Longshot/game".into()) });
         assert!(matches!(c.games[1].collector, CollectorConfig::StellarBlade { slot: Some(3), .. }));
         assert_eq!(c.games[3].pack_path.as_deref(), Some(Path::new("/somewhere/other")));
+        let (live, save) = gameatlas_core::wwhd::port_paths(Path::new("/ports/ZeldaWWHDRecomp"));
+        assert_eq!(c.games[5].collector, CollectorConfig::Wwhd { live, save, slot: Some(1), qr: true });
+        assert_eq!(
+            c.games[6].collector,
+            CollectorConfig::Wwhd { live: "/cfg/live.bin".into(), save: "/save/cking.sav".into(), slot: None, qr: false }
+        );
     }
 
     #[test]
@@ -277,6 +333,10 @@ mod tests {
             "[[game]]\npack = \"a\"\nsokcet = \"/s\"",
             "[[game]]\npack = \"../x\"",
             "prot = 1",
+            "[[game]]\npack = \"w\"\ncollector = \"wwhd\"", // no paths
+            "[[game]]\npack = \"w\"\ncollector = \"wwhd\"\nport_dir = \"/p\"\nlive = \"/l\"", // both kinds
+            "[[game]]\npack = \"w\"\ncollector = \"wwhd\"\nport_dir = \"/p\"\nslot = 3",
+            "[[game]]\npack = \"a\"\ncollector = \"longshot\"\nqr = true",
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }

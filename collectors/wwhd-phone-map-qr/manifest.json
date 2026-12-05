@@ -1,0 +1,33 @@
+{
+  "format_version": 1,
+  "id": "wwhd-phone-map",
+  "name": "Phone Map QR",
+  "version": "0.3.0",
+  "game_id": "wwhd",
+  "kind": "guest",
+  "guest": {
+    "api_version": 1,
+    "elf": "mod.elf"
+  },
+  "author": "xenovorx",
+  "description": "Shows a QR code in the Start menu's bottom-right corner. Scan it with a phone on the same Wi-Fi to open GameAtlas (the live map: Link's place, and the chests and sunken treasure this Quest Log still misses). Also writes a small live snapshot (Link's place, what is found) about once a second, so the map follows the game without saving. Needs GameAtlas running on this computer (port 8791); it writes the QR code this mod shows.",
+  "minimum_manager_version": "1.6.0",
+  "setup": [
+    {
+      "id": "build",
+      "type": "build_guest_mod",
+      "title": "Build Phone Map QR for this installation"
+    }
+  ],
+  "options": [
+    {
+      "id": "show_qr",
+      "type": "bool",
+      "name": "Show the QR code in the Start menu",
+      "default": true,
+      "menu": true,
+      "live": true,
+      "section": "Phone map"
+    }
+  ]
+}

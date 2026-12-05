@@ -68,6 +68,15 @@ fn validate(pack: &Pack) -> Result<()> {
             if pack.asset_path(&layer.image).is_none() {
                 tracing::warn!(pack = %m.id, layer = %layer.id, image = %layer.image, "layer image missing");
             }
+            for o in &layer.overlays {
+                let [[x0, z0], [x1, z1]] = o.world_bounds;
+                if !(x1 > x0 && z1 > z0) {
+                    bail!("pack {}: an overlay of layer {} has empty world_bounds", m.id, layer.id);
+                }
+                if pack.asset_path(&o.image).is_none() {
+                    tracing::warn!(pack = %m.id, layer = %layer.id, image = %o.image, "overlay image missing");
+                }
+            }
         }
     }
     for marker in &pack.bundle.markers {

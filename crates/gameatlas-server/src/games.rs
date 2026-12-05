@@ -14,7 +14,7 @@ use axum::{
 };
 use gameatlas_core::{
     FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, Pack, SaveRules, StellarBladeCollector,
-    WaypointStore, load_pack, longshot, now_ms, spawn_collector,
+    WaypointStore, WwhdCollector, load_pack, longshot, now_ms, spawn_collector, wwhd,
 };
 use gameatlas_protocol::Source;
 use serde::Serialize;
@@ -91,7 +91,7 @@ impl Games {
             };
             let initial = gameatlas_protocol::WaypointState { game_id: game_id.clone(), ..initial };
             let hub = Hub::new(initial);
-            spawn_game_collector(&c.collector, pack, &hub)?;
+            spawn_game_collector(&c.collector, pack, &hub, &url)?;
             let mut state = AppState::with_packs(hub, packs.clone(), active, store.clone());
             state.now_playing = now_playing.clone();
             spawn_slot_follower(state.clone());
@@ -181,7 +181,7 @@ fn spawn_now_playing(games: Games) -> tokio::task::JoinHandle<()> {
     })
 }
 
-fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub) -> Result<()> {
+fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub, url: &str) -> Result<()> {
     let id = pack.map(|p| p.id().to_string()).unwrap_or_default();
     match c {
         CollectorConfig::None => {}
@@ -213,6 +213,26 @@ fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub) -> 
                 None => SaveRules::default(),
             };
             spawn_collector(StellarBladeCollector::new(telemetry_file, save_dir, *slot).with_rules(rules), hub.clone());
+        }
+        CollectorConfig::Wwhd { live, save, slot, qr } => {
+            let stages = match pack {
+                Some(p) => wwhd::load_stages(&p.dir)?.unwrap_or_default(),
+                None => {
+                    tracing::warn!("no {} pack: build one with gameatlas-pack-wwhd", wwhd::GAME_ID);
+                    Default::default()
+                }
+            };
+            // The in-game QR goes in the mod's Data folder (where it writes live.bin), only if that exists.
+            if *qr {
+                match live.parent().filter(|d| d.is_dir()) {
+                    None => tracing::warn!("{id}: no Phone Map QR mod folder for {}: in-game QR not written", live.display()),
+                    Some(mod_data) => match crate::wwhd_qr::publish(url, mod_data) {
+                        Ok(name) => tracing::info!("{id}: in-game QR {name} in {}", mod_data.display()),
+                        Err(e) => tracing::warn!("{id}: in-game QR: {e:#}"),
+                    },
+                }
+            }
+            spawn_collector(WwhdCollector::new(live, save).with_stages(stages).with_slot(*slot), hub.clone());
         }
     }
     Ok(())

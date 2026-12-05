@@ -27,6 +27,7 @@
 
 pub mod config;
 pub mod games;
+pub mod wwhd_qr;
 
 pub use config::{CollectorConfig, Config, GameConfig};
 pub use games::{Games, hub_router};

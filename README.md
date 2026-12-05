@@ -94,6 +94,44 @@ It writes markers for camps, cans, supply and passcode boxes, records, corpses, 
 with names in `--lang` (default `en`). The map pictures and most icons are the game's own. The pack holds game data:
 don't share it.
 
+## The Wind Waker HD (the recomp port)
+
+The *Phone Map QR* game mod (`collectors/wwhd-phone-map-qr/`, installed through the port's Mod Manager) writes
+`live.bin` about once a second: Link's stage, position and heading, and the playing Quest Log's flags as they are in
+memory, so chests and sunken treasure tick without saving (the game has no autosave). In the Start menu it shows a QR
+code of the map's address. Add the game to `config.toml` with the portable port folder:
+
+```toml
+[[game]]
+pack = "wwhd"
+collector = "wwhd"
+port_dir = "~/Games/ZeldaWWHDRecomp"
+# or, for an install that isn't portable (AppImage):
+# live = "~/.config/wwhd/ModManager/Data/wwhd-phone-map/live.bin"
+# save = "~/.local/share/wwhd/save/user/cking.sav"
+# slot = 0      # Quest Log 0-2 to show while the game is closed
+# qr = false    # don't write the in-game QR
+```
+
+At start the server writes the QR picture and `url.txt` into the mod's Data folder (if it exists), so the in-game QR
+opens this server. With the game closed, the map shows what `cking.sav` says for the last Quest Log played (else the
+one furthest along).
+
+Build the pack from your own copy of the game (only read) and the TWWHD Randomizer's location list
+(`logic/data/location_data.yaml` from github.com/SuperDude88/TWWHD-Randomizer, MIT: place names, original items and
+which file holds each chest or salvage spot):
+
+```sh
+gameatlas-pack-wwhd build --game <port folder> --locations location_data.yaml \
+  --art ~/.local/share/wwhd-phone-map --out ~/.local/share/gameatlas/packs/wwhd
+```
+
+It writes the 220 chests, sunken treasures and other salvage spots (with their save bits), `stages.json` (each
+stage's save table and sea square, for the collector), the Great Sea (one picture per island laid over a plain sea)
+and one map per indoor stage with its floors. The island and floor pictures still come from wwhd-phone-map's Python
+builders (`--art`: their output folder), which draw them from the same game files; without `--art` the pack has
+markers on a plain sea only. The pack holds game data: don't share it.
+
 ## Pins and waypoint
 
 Long-press the map (right-click on a computer), or tap 📍 and then the map, to drop a pin: pick a symbol, add a label,
@@ -109,11 +147,13 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 | Path | What |
 |---|---|
 | `crates/gameatlas-protocol` | JSON contracts: `TelemetryFrame`, `WaypointState`, `PackManifest`, `LayerDef`, `MarkerDef` |
-| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file, Longshot, Stellar Blade), pack loader, waypoint store |
+| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file, Longshot, Stellar Blade, Wind Waker HD), pack loader, waypoint store |
 | `crates/gameatlas-server` | `axum` HTTP + WebSocket server and the `gameatlas` binary; embeds `web/` |
 | `web/` | Plain HTML/CSS/JS + Leaflet 1.9.4 (`CRS.Simple`), no build step |
 | `crates/gameatlas-pack-oot-longshot` | Builds the Longshot pack from the player's romfs (zstd + dictionaries, SARC, BYML, Switch 2 BNTX/ASTC) |
 | `crates/gameatlas-pack-stellar-blade` | Builds the Stellar Blade pack (IoStore + Oodle, zen packages, `.usmap` properties, `.pak`/`.locres` texts) |
+| `crates/gameatlas-pack-wwhd` | Builds the Wind Waker HD pack (Yaz0, SARC, BFRES external files, stage/room actor lists) |
+| `collectors/` | Game-side mods: Stellar Blade (UE4SS Lua), Wind Waker HD (*Phone Map QR*, C guest mod) |
 | `packs/demo` | A small pack drawn for this repo (no game assets) |
 
 ## API
@@ -151,7 +191,8 @@ target (the watcher also copes with in-place writes):
 ## Map Packs
 
 A pack is a folder with `manifest.json` (scenes, image layers with `world_bounds`
-`[[min_x, min_z], [max_x, max_z]]`, optional `floor_id` / `y_range` / `when: {"era": …}`), and
+`[[min_x, min_z], [max_x, max_z]]`, optional `floor_id` / `y_range` / `when: {"era": …}` / `overlays`: more
+pictures drawn over the layer's own, each with its own `world_bounds`), and
 `markers.json`. Optional manifest fields for the UI: `player_name` (default "Player") and `fit_zoom_offset` (zoom
 steps added after fitting a new picture, for pictures with wide empty margins). See `packs/demo`. Packs for real games live outside this repo and are built from
 the player's own game files: never commit game assets here.

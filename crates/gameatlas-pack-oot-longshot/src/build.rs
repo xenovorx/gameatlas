@@ -353,6 +353,7 @@ fn field(
             world_bounds: bounds(cap, w, h).context("capture entry has no camera")?,
             y_range: None,
             when: when.clone(),
+            overlays: Vec::new(),
         };
         match existing {
             Some(i) => scenes[i].layers.push(layer),
@@ -541,6 +542,7 @@ fn dungeon(ctx: &Ctx, name: &str, cap: &Value, p: &Value, markers: &mut Vec<Mark
             world_bounds: bounds(cap, w, h).context("capture entry has no camera")?,
             y_range: Some([round2(lo), round2(hi)]),
             when: BTreeMap::new(),
+            overlays: Vec::new(),
         });
         let f = &floors[i];
         let fid = Some(floor.as_str());

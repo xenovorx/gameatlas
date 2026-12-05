@@ -209,7 +209,7 @@ async fn main() -> Result<()> {
     let state_dir = args.state_dir.clone().or_else(|| config.state_dir.clone()).unwrap_or_else(|| data_dir().join("state"));
     let games = Games::start(&games, packs, Some(WaypointStore::new(state_dir)), url.clone())?;
     if games.list().is_empty() {
-        tracing::warn!("no games: build a Map Pack, or pass --mock, --longshot, --stellar-blade or --telemetry-file");
+        tracing::warn!("no games: build a Map Pack, or pass --mock, --longshot, --stellar-blade or --telemetry-file (Wind Waker HD: config.toml)");
     }
 
     let addr = SocketAddr::new(bind, port);
