@@ -9,6 +9,7 @@ pub mod pack;
 pub mod stellar_blade;
 pub mod stellar_blade_save;
 pub mod waypoints;
+pub mod team_cherry_save;
 pub mod wwhd;
 
 pub use collector::{Collector, FileWatcherCollector, MockCollector, spawn_collector};
