@@ -8,3 +8,6 @@
 *.ucas
 *.pak
 packs/stellar-blade/
+packs/wwhd/
+live.bin
+location_data.yaml

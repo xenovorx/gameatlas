@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use gameatlas_core::{
     FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, SaveRules, StellarBladeCollector,
-    WaypointStore, discover_packs, load_pack, longshot, spawn_collector, stellar_blade,
+    WaypointStore, WwhdCollector, discover_packs, load_pack, longshot, spawn_collector, stellar_blade, wwhd,
 };
 use gameatlas_server::{AppState, router, spawn_slot_follower};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -49,6 +49,13 @@ struct Args {
     /// Use this save slot instead of the newest save's.
     #[arg(long, value_name = "NN", requires = "stellar_blade", value_parser = clap::value_parser!(u8).range(0..=99))]
     slot: Option<u8>,
+    /// Follow The Wind Waker HD (the recomp port): give the port folder. Reads the Phone Map QR mod's live.bin
+    /// and the save (cking.sav). Temporary flag until the config file takes it (Phase 5d).
+    #[arg(long, value_name = "PORT_DIR", conflicts_with_all = ["mock", "telemetry_file", "longshot", "stellar_blade"])]
+    wwhd: Option<PathBuf>,
+    /// Also write the in-game QR code (the Phone Map QR mod's url.txt and picture) for this server's address.
+    #[arg(long, requires = "wwhd")]
+    wwhd_qr: bool,
     /// Where waypoints are saved (default: the user data folder's `state`).
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -127,7 +134,8 @@ async fn main() -> Result<()> {
         .clone()
         .or_else(|| args.mock.then(|| "demo".to_string()))
         .or_else(|| args.longshot.is_some().then(|| longshot::GAME_ID.to_string()))
-        .or_else(|| args.stellar_blade.then(|| stellar_blade::GAME_ID.to_string()));
+        .or_else(|| args.stellar_blade.then(|| stellar_blade::GAME_ID.to_string()))
+        .or_else(|| args.wwhd.is_some().then(|| wwhd::GAME_ID.to_string()));
     let active = match &want {
         Some(id) => match packs.iter().position(|p| p.id() == id) {
             Some(i) => Some(i),
@@ -164,6 +172,17 @@ async fn main() -> Result<()> {
             None => SaveRules::default(),
         };
         spawn_collector(StellarBladeCollector::new(path, saves, args.slot).with_rules(rules), hub.clone());
+    } else if let Some(dir) = &args.wwhd {
+        let pack = active.map(|i| &packs[i]).filter(|p| p.bundle.manifest.game_id == wwhd::GAME_ID);
+        let stages = match pack {
+            Some(p) => wwhd::load_stages(&p.dir)?.unwrap_or_default(),
+            None => {
+                tracing::warn!("no {} pack: build one with gameatlas-pack-wwhd", wwhd::GAME_ID);
+                Default::default()
+            }
+        };
+        let (live, save) = wwhd::port_paths(dir);
+        spawn_collector(WwhdCollector::new(live, save).with_stages(stages), hub.clone());
     } else if let Some(path) = &args.telemetry_file {
         spawn_collector(FileWatcherCollector::new(path), hub.clone());
     } else if let Some(arg) = &args.longshot {
@@ -179,7 +198,7 @@ async fn main() -> Result<()> {
         let north = pack.map(|p| p.bundle.manifest.north).unwrap_or_default();
         spawn_collector(LongshotCollector::new(socket, rules, north), hub.clone());
     } else {
-        tracing::info!("no collector: pass --mock, --longshot, --stellar-blade or --telemetry-file <path>");
+        tracing::info!("no collector: pass --mock, --longshot, --stellar-blade, --wwhd or --telemetry-file <path>");
     }
 
     let state = AppState::new(hub, packs, active, Some(store));
@@ -195,6 +214,13 @@ async fn main() -> Result<()> {
     println!("\nGameAtlas {} on {url}  (this PC: http://localhost:{}/)", env!("CARGO_PKG_VERSION"), args.port);
     if !args.no_qr {
         print_qr(&url);
+    }
+    if let (true, Some(dir)) = (args.wwhd_qr, &args.wwhd) {
+        let mod_data = wwhd::port_paths(dir).0.parent().map(PathBuf::from).unwrap_or_default();
+        match gameatlas_server::wwhd_qr::publish(&url, &mod_data) {
+            Ok(name) => tracing::info!("in-game QR: {} in {}", name, mod_data.display()),
+            Err(e) => tracing::warn!("in-game QR: {e:#}"),
+        }
     }
     println!("Scan with your phone (same Wi-Fi). Ctrl+C stops.\n");
 

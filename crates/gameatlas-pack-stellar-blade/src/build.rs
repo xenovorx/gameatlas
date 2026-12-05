@@ -640,6 +640,7 @@ pub fn build(opt: &Options) -> Result<Summary> {
                 world_bounds: f.world_bounds,
                 y_range: f.y_range,
                 when: BTreeMap::new(),
+                overlays: Vec::new(),
             });
         }
         summary.layers += layers.len();

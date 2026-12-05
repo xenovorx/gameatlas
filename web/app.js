@@ -34,6 +34,8 @@ const map = L.map("map", {
   crs: L.CRS.Simple, minZoom: -6, maxZoom: 6, zoomSnap: 0.25, zoomDelta: 0.5,
   attributionControl: false, zoomControl: false,
 });
+// Map pictures go in their own pane under pins and paths; a layer's overlays stack on its picture in order.
+map.createPane("maps").style.zIndex = 350;
 // Pin button above the zoom buttons: tap it, then the map (long-press works too).
 const PinControl = L.Control.extend({
   onAdd() {
@@ -212,8 +214,11 @@ function render(force) {
   if (layerChanged || force) {
     const bounds = layerBounds(layer);
     if (imageLayer) map.removeLayer(imageLayer);
-    imageLayer = L.imageOverlay(assetUrl(layer.image), bounds).addTo(map);
-    imageLayer.bringToBack();
+    imageLayer = L.layerGroup([layer, ...(layer.overlays || [])].map((p) =>
+      L.imageOverlay(assetUrl(p.image), layerBounds(p), { pane: "maps" }))).addTo(map);
+    // Big worlds (a whole sea in game units) need to zoom out further than the usual -6.
+    map.setMinZoom(-30);
+    map.setMinZoom(Math.min(-6, Math.floor(map.getBoundsZoom(bounds)) - 1));
     map.setMaxBounds(bounds.pad(0.5));
     if (sceneChanged || !ui.layerId || force) {
       map.fitBounds(bounds, { animate: false });

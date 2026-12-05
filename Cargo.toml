@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/gameatlas-protocol", "crates/gameatlas-core", "crates/gameatlas-server", "crates/gameatlas-pack-oot-longshot", "crates/gameatlas-pack-stellar-blade"]
+members = ["crates/gameatlas-protocol", "crates/gameatlas-core", "crates/gameatlas-server", "crates/gameatlas-pack-oot-longshot", "crates/gameatlas-pack-stellar-blade", "crates/gameatlas-pack-wwhd"]
 
 [workspace.package]
 version = "0.1.0"

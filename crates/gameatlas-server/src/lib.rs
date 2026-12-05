@@ -13,6 +13,8 @@
 //! The waypoints shown (and broadcast) follow the save slot of the latest frame: when the game reports another
 //! slot, [`spawn_slot_follower`] loads that slot's `waypoints.json`.
 
+pub mod wwhd_qr;
+
 use axum::{
     Json, Router,
     body::Body,

@@ -229,6 +229,18 @@ pub struct LayerDef {
     /// Only shown when every key matches the frame's `context` (e.g. `{"era": "adult"}`).
     #[serde(default)]
     pub when: BTreeMap<String, serde_json::Value>,
+    /// More pictures drawn over `image`, each on its own world rectangle (e.g. the islands on a sea).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlays: Vec<OverlayDef>,
+}
+
+/// A picture drawn over a layer's own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayDef {
+    /// Image path relative to the pack folder.
+    pub image: String,
+    /// World rectangle the image covers: `[[min_x, min_z], [max_x, max_z]]`.
+    pub world_bounds: [[f64; 2]; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
