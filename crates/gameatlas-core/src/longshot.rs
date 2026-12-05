@@ -72,16 +72,25 @@ impl LongshotRules {
     }
 }
 
-/// Split a bridge map name into the GameAtlas scene id and the era it names, if any.
-/// `HyruleField_Child` -> (`HyruleField`, Some(`child`)); `FireTemple` -> (`FireTemple`, None).
-pub fn split_map(map: &str) -> (&str, Option<&'static str>) {
-    if let Some(s) = map.strip_suffix("_Child") {
-        (s, Some("child"))
-    } else if let Some(s) = map.strip_suffix("_Adult") {
-        (s, Some("adult"))
-    } else {
-        (map, None)
+/// Split a bridge map name into the GameAtlas scene id, the era it names, and any variant after the era.
+/// `HyruleField_Child` -> (`HyruleField`, Some(`child`), None); `FireTemple` -> (`FireTemple`, None, None);
+/// `KakarikoVillage_Adult_Alternative` -> (`KakarikoVillage`, Some(`adult`), Some(`Alternative`)): a story-state
+/// version of the same area, drawn with the same map.
+pub fn split_map(map: &str) -> (&str, Option<&'static str>, Option<&str>) {
+    for (tag, era) in [("_Child", "child"), ("_Adult", "adult")] {
+        let mut from = 0;
+        while let Some(i) = map[from..].find(tag).map(|i| from + i) {
+            let rest = &map[i + tag.len()..];
+            if rest.is_empty() {
+                return (&map[..i], Some(era), None);
+            }
+            if let Some(v) = rest.strip_prefix('_') {
+                return (&map[..i], Some(era), (!v.is_empty()).then_some(v));
+            }
+            from = i + tag.len();
+        }
     }
+    (map, None, None)
 }
 
 /// Where the bridge listens when the user names a game folder, a socket, or nothing.
@@ -191,7 +200,7 @@ impl Translator {
             self.map = Some(m.to_string());
         }
         let map = self.map.clone()?;
-        let (scene_id, map_era) = split_map(&map);
+        let (scene_id, map_era, variant) = split_map(&map);
         let scene = self.rules.scenes.get(scene_id);
 
         // Progress flags read in this scene: their live values are the truth (a reload can clear one).
@@ -219,6 +228,9 @@ impl Translator {
         let era = game["age"].as_str().or(map_era);
         if let Some(era) = era {
             context.insert("era".into(), json!(era));
+        }
+        if let Some(v) = variant {
+            context.insert("variant".into(), json!(v));
         }
         for key in ["loading", "event"] {
             if let Some(b) = game[key].as_bool() {
@@ -584,9 +596,23 @@ mod tests {
 
     #[test]
     fn split_map_names() {
-        assert_eq!(split_map("HyruleField_Child"), ("HyruleField", Some("child")));
-        assert_eq!(split_map("Market_Adult"), ("Market", Some("adult")));
-        assert_eq!(split_map("FireTemple"), ("FireTemple", None));
+        assert_eq!(split_map("HyruleField_Child"), ("HyruleField", Some("child"), None));
+        assert_eq!(split_map("Market_Adult"), ("Market", Some("adult"), None));
+        assert_eq!(split_map("FireTemple"), ("FireTemple", None, None));
+        // Seen live 2026-12-03 in adult Kakariko: the era is not the last part.
+        assert_eq!(
+            split_map("KakarikoVillage_Adult_Alternative"),
+            ("KakarikoVillage", Some("adult"), Some("Alternative"))
+        );
+        assert_eq!(split_map("Foo_Childish_Child"), ("Foo_Childish", Some("child"), None));
+    }
+
+    #[test]
+    fn story_variant_maps_to_its_area() {
+        let mut tr = Translator::new(rules(), North::NegZ);
+        let f = tr.frame(&json!({"map":"KakarikoVillage_Adult_Alternative","pos":[1.0,97.0,2.0]})).unwrap();
+        assert_eq!(f.location.unwrap().scene_id, "KakarikoVillage");
+        assert_eq!((&f.context["era"], &f.context["variant"]), (&json!("adult"), &json!("Alternative")));
     }
 
     #[test]

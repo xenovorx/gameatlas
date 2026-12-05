@@ -250,7 +250,7 @@ function renderHeader(sc, layer) {
     if (c) for (const [k, v] of Object.entries(c)) if (k !== "seconds") parts.push(`${k} ${v}`);
     if (f.location && f.location.scene_id !== sc.id) {
       const ps = scene(f.location.scene_id);
-      parts.push(`${playerName()} is in ${ps ? ps.name : f.location.scene_id}`);
+      parts.push(ps ? `${playerName()} is in ${ps.name}` : `${playerName()} is in an area this map doesn't have (${f.location.scene_id})`);
     }
   } else parts.push("Waiting for the game…");
   $("sub").textContent = parts.join(" · ");
