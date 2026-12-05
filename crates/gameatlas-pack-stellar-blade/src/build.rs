@@ -26,6 +26,7 @@ const FAR: f64 = 100_000.0;
 const CATEGORIES: &[(&str, &str, &str)] = &[
     ("camp", "Camps", "#4fc3f7"),
     ("can", "Cans", "#ffca28"),
+    ("nier_can", "NieR cans", "#d7ccc8"),
     ("supply", "Supply boxes", "#66bb6a"),
     ("passcode", "Passcode boxes", "#ab47bc"),
     ("records", "Records", "#e0e0e0"),
@@ -373,17 +374,42 @@ impl Builder<'_> {
         }
     }
 
+    /// One marker per `CanTable` row. A shelf can sits at the spawn that detects or gives it, else at the pickup
+    /// that drops it: some cans have only a "tracking" spawn (`캔 003 추적용 Env`) that no level places, and their
+    /// real place is an `EventItemTable` row (8 of 49, 2026-12-04). `Can_Nier_N` rows give `Money_Nier` (the NieR
+    /// collaboration), not a shelf can, so they are their own category; the save rule for them is not known yet,
+    /// so they are ticked by hand.
     fn cans(&mut self) {
         let tables = self.tables;
+        let mut drops: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (table, column) in [("EventItemTable", "SpawnItemAlias"), ("ItemSpawnTable", "ItemAlias")] {
+            for (alias, row) in tables.get(table) {
+                if let Some(item) = text(row, column) {
+                    drops.entry(item).or_default().push(alias);
+                }
+            }
+        }
         for (can, row) in tables.get("CanTable") {
-            let spawns = [text(row, "DetectEnvSpawnAlias"), text(row, "AcquireEnvSpawnAlias")];
-            let found = spawns.iter().flatten().find_map(|a| Some((*a, self.positions.find(tables, a).map(|(w, p)| (w.to_string(), p))?)));
+            let shelf = text(row, "ItemAlias") == Some(can.as_str());
+            let category = if shelf { "can" } else { "nier_can" };
+            let mut spawns: Vec<&str> =
+                [text(row, "DetectEnvSpawnAlias"), text(row, "AcquireEnvSpawnAlias")].into_iter().flatten().collect();
+            if shelf {
+                spawns.extend(drops.get(can.as_str()).into_iter().flatten());
+            }
+            let found = spawns.iter().find_map(|a| Some((*a, self.positions.find(tables, a).map(|(w, p)| (w.to_string(), p))?)));
             let Some((alias, (world, ue))) = found else {
-                *self.out.unplaced.entry("can").or_default() += 1;
+                if spawns.iter().any(|a| self.real_zone(a)) {
+                    *self.out.unplaced.entry(category).or_default() += 1;
+                }
                 continue;
             };
-            let name = self.name(text(row, "StringKeyTitle")).unwrap_or_else(|| readable(can));
-            self.marker(format!("can:{can}"), "can", name, alias, (&world, ue), true);
+            let name = match self.name(text(row, "StringKeyTitle")) {
+                Some(n) => n,
+                None if !shelf => format!("NieR can {}", can.rsplit('_').next().unwrap_or(can)),
+                None => readable(can),
+            };
+            self.marker(format!("{category}:{can}"), category, name, alias, (&world, ue), shelf);
         }
     }
 
@@ -449,6 +475,7 @@ fn readable(alias: &str) -> String {
 const CATEGORY_ICONS: &[(&str, &str)] = &[
     ("camp", "Map/Icon_Map_SimplyCamp"),
     ("can", "Item/Icon_Item_Can"),
+    ("nier_can", "Item/Icon_Item_Can"),
     ("supply", "Map/Pin/Icon_Pin_Box"),
     ("passcode", "Map/Pin/Icon_Pin_Puzzle"),
     ("records", "Album/Icons/Icon_Book"),
