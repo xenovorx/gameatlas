@@ -147,12 +147,13 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 | Path | What |
 |---|---|
 | `crates/gameatlas-protocol` | JSON contracts: `TelemetryFrame`, `WaypointState`, `PackManifest`, `LayerDef`, `MarkerDef` |
-| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file, Longshot, Stellar Blade, Wind Waker HD), pack loader, waypoint store |
+| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file, Longshot, Stellar Blade, Wind Waker HD), pack loader, waypoint store, Team Cherry save decoder (Hollow Knight, Silksong) |
 | `crates/gameatlas-server` | `axum` HTTP + WebSocket server and the `gameatlas` binary; embeds `web/` |
 | `web/` | Plain HTML/CSS/JS + Leaflet 1.9.4 (`CRS.Simple`), no build step |
 | `crates/gameatlas-pack-oot-longshot` | Builds the Longshot pack from the player's romfs (zstd + dictionaries, SARC, BYML, Switch 2 BNTX/ASTC) |
 | `crates/gameatlas-pack-stellar-blade` | Builds the Stellar Blade pack (IoStore + Oodle, zen packages, `.usmap` properties, `.pak`/`.locres` texts) |
 | `crates/gameatlas-pack-wwhd` | Builds the Wind Waker HD pack (Yaz0, SARC, BFRES external files, stage/room actor lists) |
+| `crates/gameatlas-unity` | Reads Unity player files for pack builders (SerializedFile, UnityFS bundles, type trees, transforms, sprites, textures) |
 | `collectors/` | Game-side mods: Stellar Blade (UE4SS Lua), Wind Waker HD (*Phone Map QR*, C guest mod) |
 | `packs/demo` | A small pack drawn for this repo (no game assets) |
 
