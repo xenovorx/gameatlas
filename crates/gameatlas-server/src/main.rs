@@ -1,24 +1,29 @@
 //! `gameatlas`: serve a live companion map to any browser on the LAN.
+//!
+//! With no game flags it reads `~/.config/gameatlas/config.toml` (or `--config`): every game listed there, one
+//! address. The single-game flags (`--longshot`, `--stellar-blade`, `--telemetry-file`, `--mock`, `--pack`,
+//! `--pack-path`) still work: they make a one-game setup and don't read the config file.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use gameatlas_core::{
-    FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, SaveRules, StellarBladeCollector,
-    WaypointStore, discover_packs, load_pack, longshot, spawn_collector, stellar_blade,
-};
-use gameatlas_server::{AppState, router, spawn_slot_follower};
+use gameatlas_core::{WaypointStore, discover_packs, load_pack, longshot, stellar_blade};
+use gameatlas_server::{CollectorConfig, Config, GameConfig, Games, hub_router};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(name = "gameatlas", version, about = "Local-first live companion map for PC games, ports and recomps")]
 struct Args {
-    /// Port to listen on (8791 while wwhd-phone-map still uses 8790).
-    #[arg(long, default_value_t = 8791)]
-    port: u16,
-    /// Address to bind; 0.0.0.0 lets phones on the LAN connect, 127.0.0.1 keeps it on this PC.
-    #[arg(long, default_value = "0.0.0.0")]
-    bind: IpAddr,
+    /// Config file listing the games (default: ~/.config/gameatlas/config.toml, if it exists).
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["pack_path", "pack", "mock", "telemetry_file", "longshot", "stellar_blade"])]
+    config: Option<PathBuf>,
+    /// Port to listen on (default 8791, or the config's `port`).
+    #[arg(long)]
+    port: Option<u16>,
+    /// Address to bind (default 0.0.0.0, or the config's `bind`); 0.0.0.0 lets phones on the LAN connect,
+    /// 127.0.0.1 keeps it on this PC.
+    #[arg(long)]
+    bind: Option<IpAddr>,
     /// Folder holding Map Packs (default: ./packs if present, else the user data folder).
     #[arg(long)]
     packs_dir: Option<PathBuf>,
@@ -101,17 +106,72 @@ fn print_qr(url: &str) {
     }
 }
 
+/// The single-game flags as a one-game setup; `None` when none was given.
+fn legacy_game(args: &Args, packs: &[gameatlas_core::Pack]) -> Result<Option<GameConfig>> {
+    let collector = if args.mock {
+        CollectorConfig::Mock
+    } else if let (true, Some(t), Some(s)) = (args.stellar_blade, &args.telemetry_file, &args.save_dir) {
+        CollectorConfig::StellarBlade { telemetry_file: t.clone(), save_dir: s.clone(), slot: args.slot }
+    } else if let Some(t) = &args.telemetry_file {
+        CollectorConfig::TelemetryFile { telemetry_file: t.clone() }
+    } else if let Some(arg) = &args.longshot {
+        CollectorConfig::Longshot { socket: (!arg.as_os_str().is_empty()).then(|| arg.clone()) }
+    } else if args.pack.is_some() || args.pack_path.is_some() {
+        CollectorConfig::None
+    } else {
+        return Ok(None);
+    };
+    let want = args
+        .pack
+        .clone()
+        .or_else(|| args.mock.then(|| "demo".to_string()))
+        .or_else(|| args.longshot.is_some().then(|| longshot::GAME_ID.to_string()))
+        .or_else(|| args.stellar_blade.then(|| stellar_blade::GAME_ID.to_string()));
+    let pack = match want {
+        Some(id) if packs.iter().any(|p| p.id() == id) => id,
+        Some(id) if args.pack.is_some() => bail!("pack `{id}` not found"),
+        Some(id) => id, // the game's own id: it runs without a map (warned about later)
+        None => match packs.first() {
+            Some(p) => p.id().to_string(),
+            None => "game".to_string(),
+        },
+    };
+    if args.mock && !packs.iter().any(|p| p.id() == pack) {
+        bail!("--mock needs a pack (none found)");
+    }
+    Ok(Some(GameConfig { pack, pack_path: None, collector }))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
+    let single = args.mock
+        || args.telemetry_file.is_some()
+        || args.longshot.is_some()
+        || args.stellar_blade
+        || args.pack.is_some()
+        || args.pack_path.is_some();
+
+    // The config file: --config, else the default one if it exists (never with the single-game flags).
+    let config = match &args.config {
+        Some(p) => Config::load(p)?,
+        None if single => Config::default(),
+        None => match Config::default_path().filter(|p| p.is_file()) {
+            Some(p) => {
+                tracing::info!("config {}", p.display());
+                Config::load(&p)?
+            }
+            None => Config::default(),
+        },
+    };
 
     let packs = if let Some(p) = &args.pack_path {
         vec![load_pack(p).with_context(|| format!("loading pack {}", p.display()))?]
     } else {
-        let dir = args.packs_dir.clone().unwrap_or_else(|| {
+        let dir = args.packs_dir.clone().or_else(|| config.packs_dir.clone()).unwrap_or_else(|| {
             let local = PathBuf::from("packs");
             if local.is_dir() { local } else { data_dir().join("packs") }
         });
@@ -122,83 +182,45 @@ async fn main() -> Result<()> {
             Vec::new()
         }
     };
-    let want = args
-        .pack
-        .clone()
-        .or_else(|| args.mock.then(|| "demo".to_string()))
-        .or_else(|| args.longshot.is_some().then(|| longshot::GAME_ID.to_string()))
-        .or_else(|| args.stellar_blade.then(|| stellar_blade::GAME_ID.to_string()));
-    let active = match &want {
-        Some(id) => match packs.iter().position(|p| p.id() == id) {
-            Some(i) => Some(i),
-            None if args.pack.is_some() => bail!("pack `{id}` not found"),
-            None => (!packs.is_empty()).then_some(0),
-        },
-        None => (!packs.is_empty()).then_some(0),
-    };
-    for (i, p) in packs.iter().enumerate() {
-        let mark = if Some(i) == active { "*" } else { " " };
-        tracing::info!("{mark} pack {} ({}) in {}", p.id(), p.bundle.manifest.name, p.dir.display());
+    for p in &packs {
+        tracing::info!("pack {} ({}) in {}", p.id(), p.bundle.manifest.name, p.dir.display());
     }
 
-    let store = WaypointStore::new(args.state_dir.clone().unwrap_or_else(|| data_dir().join("state")));
-    let initial = match active.map(|i| &packs[i]) {
-        Some(p) => store.load(&p.bundle.manifest.game_id, None).unwrap_or_default(),
-        None => Default::default(),
-    };
-    let hub = Hub::new(initial);
-
-    if args.mock {
-        let Some(i) = active else { bail!("--mock needs a pack (none found)") };
-        spawn_collector(MockCollector::new(packs[i].bundle.clone()), hub.clone());
-    } else if let (true, Some(path), Some(saves)) = (args.stellar_blade, &args.telemetry_file, &args.save_dir) {
-        let pack = active.map(|i| &packs[i]).filter(|p| p.bundle.manifest.game_id == stellar_blade::GAME_ID);
-        if pack.is_none() {
-            tracing::warn!("no {} pack: there is no map to show the player on", stellar_blade::GAME_ID);
-        }
-        let rules = match pack {
-            Some(p) => SaveRules::load(&p.dir)?.unwrap_or_else(|| {
-                tracing::warn!("the pack has no save_rules.toml: only items and cans will show as done");
-                Default::default()
-            }),
-            None => SaveRules::default(),
-        };
-        spawn_collector(StellarBladeCollector::new(path, saves, args.slot).with_rules(rules), hub.clone());
-    } else if let Some(path) = &args.telemetry_file {
-        spawn_collector(FileWatcherCollector::new(path), hub.clone());
-    } else if let Some(arg) = &args.longshot {
-        let socket = longshot::socket_path((!arg.as_os_str().is_empty()).then_some(arg.as_path()));
-        let pack = active.map(|i| &packs[i]).filter(|p| p.bundle.manifest.game_id == longshot::GAME_ID);
-        if pack.is_none() {
-            tracing::warn!("no {} pack: the map stays empty (build one with gameatlas-pack-oot-longshot)", longshot::GAME_ID);
-        }
-        let rules = match pack {
-            Some(p) => LongshotRules::load(&p.dir)?.unwrap_or_default(),
-            None => LongshotRules::default(),
-        };
-        let north = pack.map(|p| p.bundle.manifest.north).unwrap_or_default();
-        spawn_collector(LongshotCollector::new(socket, rules, north), hub.clone());
+    let games: Vec<GameConfig> = if let Some(g) = legacy_game(&args, &packs)? {
+        vec![g]
+    } else if !config.games.is_empty() {
+        config.games.clone()
     } else {
-        tracing::info!("no collector: pass --mock, --longshot, --stellar-blade or --telemetry-file <path>");
+        // Nothing set up: every pack, map only.
+        if !packs.is_empty() {
+            tracing::info!("no games set up: showing every pack without live data (see --help for config.toml)");
+        }
+        packs.iter().map(|p| GameConfig { pack: p.id().to_string(), pack_path: None, collector: CollectorConfig::None }).collect()
+    };
+
+    let port = args.port.or(config.port).unwrap_or(8791);
+    let bind = args.bind.or(config.bind).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    let host = if bind.is_unspecified() { lan_ip().unwrap_or(IpAddr::from([127, 0, 0, 1])) } else { bind };
+    let url = match host {
+        IpAddr::V6(v6) => format!("http://[{v6}]:{port}/"),
+        IpAddr::V4(v4) => format!("http://{v4}:{port}/"),
+    };
+
+    let state_dir = args.state_dir.clone().or_else(|| config.state_dir.clone()).unwrap_or_else(|| data_dir().join("state"));
+    let games = Games::start(&games, packs, Some(WaypointStore::new(state_dir)), url.clone())?;
+    if games.list().is_empty() {
+        tracing::warn!("no games: build a Map Pack, or pass --mock, --longshot, --stellar-blade or --telemetry-file");
     }
 
-    let state = AppState::new(hub, packs, active, Some(store));
-    spawn_slot_follower(state.clone());
-    let addr = SocketAddr::new(args.bind, args.port);
+    let addr = SocketAddr::new(bind, port);
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
-
-    let host = if args.bind.is_unspecified() { lan_ip().unwrap_or(IpAddr::from([127, 0, 0, 1])) } else { args.bind };
-    let url = match host {
-        IpAddr::V6(v6) => format!("http://[{v6}]:{}/", args.port),
-        IpAddr::V4(v4) => format!("http://{v4}:{}/", args.port),
-    };
-    println!("\nGameAtlas {} on {url}  (this PC: http://localhost:{}/)", env!("CARGO_PKG_VERSION"), args.port);
+    println!("\nGameAtlas {} on {url}  (this PC: http://localhost:{port}/)", env!("CARGO_PKG_VERSION"));
     if !args.no_qr {
         print_qr(&url);
     }
-    println!("Scan with your phone (same Wi-Fi). Ctrl+C stops.\n");
+    println!("Scan with your phone (same Wi-Fi), or use \"Add a phone\" in the page's menu. Ctrl+C stops.\n");
 
-    axum::serve(listener, router(state))
+    axum::serve(listener, hub_router(games))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

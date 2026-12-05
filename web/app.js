@@ -9,6 +9,10 @@ const store = {
   del: (k) => { try { localStorage.removeItem("ga." + k); } catch { /* private mode */ } },
 };
 
+/** This page's game: the `<id>` of `/g/<id>/` (null if the page is served elsewhere). */
+const GAME = (() => { const m = location.pathname.match(/\/g\/([^/]+)\//); return m ? decodeURIComponent(m[1]) : null; })();
+if (GAME) lastGame.set(GAME);
+
 const ui = {
   pack: null,            // {manifest, markers}
   frame: null,           // latest TelemetryFrame
@@ -22,7 +26,7 @@ const ui = {
   selected: null,        // marker id picked in the list
   spoilerFree: store.get("spoilerFree", false),
   hideDone: store.get("hideDone", false),
-  hiddenCats: new Set(store.get("hiddenCats", [])),
+  hiddenCats: new Set(),  // categories turned off; per game (set once the pack is loaded)
   sheetOpen: store.get("sheetOpen", true),
   dropMode: false,       // the next tap on the map drops a pin
   lastFrameAt: 0,        // when the shown frame was sampled, on this device's clock
@@ -917,13 +921,15 @@ $("spoiler-free").addEventListener("change", (e) => { ui.spoilerFree = e.target.
 $("hide-done").checked = ui.hideDone;
 $("hide-done").addEventListener("change", (e) => { ui.hideDone = e.target.checked; store.set("hideDone", ui.hideDone); markerKey = ""; listKey = ""; render(); });
 
+function hiddenCatsKey() { return "hiddenCats." + ui.pack.manifest.id; }
+
 function renderCategoryPills() {
   const box = $("category-pills");
   box.replaceChildren();
   for (const c of ui.pack.manifest.categories || []) {
     const b = chip("", !ui.hiddenCats.has(c.id), () => {
       if (ui.hiddenCats.has(c.id)) ui.hiddenCats.delete(c.id); else ui.hiddenCats.add(c.id);
-      store.set("hiddenCats", [...ui.hiddenCats]);
+      store.set(hiddenCatsKey(), [...ui.hiddenCats]);
       markerKey = "";
       listKey = "";
       renderCategoryPills();
@@ -990,6 +996,7 @@ function connect() {
     if (msg.type === "hello") {
       if (msg.now_ms) ui.clockOffset = msg.now_ms - Date.now();
     } else if (msg.type === "frame") { takeFrame(msg.frame); render(); }
+    else if (msg.type === "now_playing") showNowPlaying(msg);
     else if (msg.type === "waypoints") acceptWaypoints(msg.waypoints);
   };
   ws.onclose = () => {
@@ -1002,11 +1009,38 @@ function connect() {
 }
 setInterval(updateStatus, 1000);
 
+// ---------------------------------------------------------------- other games on this PC, "Add a phone"
+// When another game starts being played, offer it; never jump by itself (the user may be reading this map).
+let nowPlaying = null;
+const npDismissed = new Set();
+function showNowPlaying(msg) {
+  nowPlaying = msg.id ? msg : null;
+  const show = nowPlaying && GAME && nowPlaying.id !== GAME && !npDismissed.has(nowPlaying.id);
+  $("np-row").hidden = !show;
+  if (show) $("np-chip").textContent = `▶ Now playing: ${nowPlaying.name || nowPlaying.id} · switch`;
+}
+$("np-chip").addEventListener("click", () => {
+  if (!nowPlaying) return;
+  lastGame.set(nowPlaying.id);
+  location.href = `/g/${encodeURIComponent(nowPlaying.id)}/`;
+});
+$("np-dismiss").addEventListener("click", () => { if (nowPlaying) npDismissed.add(nowPlaying.id); showNowPlaying(nowPlaying || {}); });
+
+function setMenu(open) {
+  $("menu").hidden = !open;
+  $("menu-btn").setAttribute("aria-expanded", String(open));
+}
+$("menu-btn").addEventListener("click", (e) => { e.stopPropagation(); setMenu($("menu").hidden); });
+$("menu-phone").addEventListener("click", () => { setMenu(false); openAddPhone(); });
+document.addEventListener("click", (e) => { if (!$("menu").hidden && !$("menu").contains(e.target)) setMenu(false); });
+
 async function start() {
   try {
     const res = await fetch("api/pack");
     if (!res.ok) throw new Error(await res.text());
     ui.pack = await res.json();
+    // Before 5a the turned-off categories were one list for every game: take it over once.
+    ui.hiddenCats = new Set(store.get(hiddenCatsKey(), store.get("hiddenCats", [])));
     document.title = "GameAtlas · " + ui.pack.manifest.name;
     $("back-to-link").textContent = "◀ " + playerName();
     $("follow").title = `Keep ${playerName()} in view`;
