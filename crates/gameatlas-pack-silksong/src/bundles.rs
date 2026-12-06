@@ -107,6 +107,8 @@ impl Bundles {
 /// An asset another bundle holds: its fields, and its script's class name if it is a ScriptableObject.
 #[derive(Debug, Clone)]
 pub struct Linked {
+    /// Where the asset is, to follow its references.
+    pub obj: gameatlas_unity::ObjRef,
     pub name: String,
     pub script: Option<String>,
     pub value: gameatlas_unity::Value,
@@ -133,7 +135,7 @@ impl Bundles {
             let value = a.read(o)?;
             let script = a.script_name(o);
             let name = value.str_of("m_Name").unwrap_or_default().to_string();
-            out.insert(l.clone(), Linked { name, script, value });
+            out.insert(l.clone(), Linked { obj: o, name, script, value });
         }
         Ok(out)
     }

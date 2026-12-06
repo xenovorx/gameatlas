@@ -5,6 +5,7 @@
 
 pub mod build;
 pub mod bundles;
+pub mod icons;
 pub mod items;
 pub mod level;
 pub mod map;

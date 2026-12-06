@@ -49,6 +49,8 @@ pub struct Pin {
     pub parent: String,
     pub area: String,
     pub pos: [f64; 2],
+    /// The picture the map shows for it.
+    pub sprite: Option<gameatlas_unity::ObjRef>,
 }
 
 /// A scene's place on the map: the union of its room parts.
@@ -112,7 +114,8 @@ pub fn read(b: &Bundles, a: &mut Assets, scene_names: &HashSet<String>) -> Resul
             "GameMapScene" => rooms.push(room(a, file, bh, area_of(&bh.path), rel(bh.pos))?),
             "MapPin" => {
                 let parent = bh.path.rsplit('/').nth(1).unwrap_or_default().to_string();
-                pins.push(Pin { kind: strip_copy(&bh.name).to_string(), parent, area: area_of(&bh.path), pos: rel(bh.pos) });
+                let sprite = a.renderer_sprite(bh.game_object).ok().flatten();
+                pins.push(Pin { kind: strip_copy(&bh.name).to_string(), parent, area: area_of(&bh.path), pos: rel(bh.pos), sprite });
             }
             _ => {}
         }

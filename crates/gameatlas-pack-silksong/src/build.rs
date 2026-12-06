@@ -2,6 +2,7 @@
 //! `save_rules.toml`, from the game's Addressables folder. The game files are only read.
 
 use crate::bundles::{self, Bundles};
+use crate::icons;
 use crate::items::{self, CATEGORIES};
 use crate::level::{self, Level};
 use crate::map::{self, GameMap};
@@ -34,6 +35,8 @@ pub struct Summary {
     pub rooms: usize,
     pub scenes: usize,
     pub picture: [u32; 2],
+    /// Game pictures written to `icons/`.
+    pub icons: usize,
     pub warnings: Vec<String>,
 }
 
@@ -193,6 +196,18 @@ pub fn build(o: &Options) -> Result<Summary> {
     let bounds = [bb[0] - margin, bb[1] - margin, bb[2] + margin, bb[3] + margin];
     let picture = map::draw(&a, &gmap, bounds, o.px, &mut s.warnings)?;
     s.picture = [picture.width, picture.height];
+    // The map's own pin pictures (benches, bellways, fleas…), one per category.
+    let mut pics = icons::Pictures::default();
+    let mut pin_icons: HashMap<&'static str, String> = HashMap::new();
+    for p in &gmap.pins {
+        let Some((category, _, _)) = items::pin(&p.kind, p.area == "Flea Tracker Markers") else { continue };
+        if pin_icons.contains_key(category) {
+            continue;
+        }
+        if let Some(f) = p.sprite.and_then(|sp| pics.sprite(&b, &mut a, sp, &mut s.warnings)) {
+            pin_icons.insert(category, f);
+        }
+    }
     drop(a);
 
     // The scenes, then the items their pickups give (in other bundles).
@@ -201,6 +216,18 @@ pub fn build(o: &Options) -> Result<Summary> {
     let mut a = Assets::new();
     b.load(&mut a, &mono_path)?;
     let linked = b.read_links(&mut a, levels.iter().flat_map(|l| l.pickups.iter().filter_map(|p| p.item.as_ref())))?;
+    // Each item's own picture, and the named inventory pictures.
+    let mut item_icons: HashMap<&crate::scene::Link, String> = HashMap::new();
+    for (l, it) in &linked {
+        if let Some(f) = pics.item(&b, &mut a, it.obj, &it.value, &mut s.warnings) {
+            item_icons.insert(l, f);
+        }
+    }
+    if let Err(e) = b.load(&mut a, &b.aa.join(icons::INVENTORY_ATLAS)) {
+        s.warnings.push(format!("inventory pictures: {e:#}"));
+    }
+    let wanted: Vec<&str> = icons::CATEGORY.iter().chain(icons::PLACE).chain(icons::RELICS).map(|(_, n)| *n).collect();
+    let named = pics.named(&b, &mut a, &wanted, &mut s.warnings);
     drop(a);
     let fallback = door_fallbacks(&gmap, &levels);
 
@@ -268,8 +295,14 @@ pub fn build(o: &Options) -> Result<Summary> {
                 continue;
             };
             let spoiler = matches!(item.category, "tool" | "relic" | "memento" | "quest" | "key" | "item");
+            let icon = match item.category {
+                "relic" => icons::relic(&item.name).and_then(|r| named.get(r)).cloned(),
+                _ => pk.item.as_ref().and_then(|i| item_icons.get(i)).cloned(),
+            };
             if out.push(format!("{}/{}", l.scene, pk.path), item.category, item.name, p, flag, spoiler, note(by_door)) {
                 s.by_door += usize::from(by_door);
+                // For now the picture's file name; made a path (or dropped, if it is the category's) below.
+                out.markers.last_mut().expect("just pushed").icon = icon;
             }
         }
     }
@@ -278,7 +311,34 @@ pub fn build(o: &Options) -> Result<Summary> {
         let note = if p.area == "Flea Tracker Markers" { items::tidy(&p.parent) } else { format!("{} · {}", area_name(&p.area), p.parent) };
         out.push(format!("pin/{}/{}/{i}", p.parent, p.kind), category, name, p.pos, pd.map(|b| format!("pd:{b}")), false, note);
     }
-    let markers = out.markers;
+    let mut markers = out.markers;
+    // A category shows its named picture, else its map pin's, else the picture most of its markers have.
+    let mut category_icons: BTreeMap<&str, String> = BTreeMap::new();
+    for (id, _, _) in CATEGORIES {
+        let named_icon = icons::CATEGORY.iter().chain(icons::PLACE).find(|(c, _)| c == id).and_then(|(_, n)| named.get(*n));
+        let pin_icon = if items::PLACES.contains(id) { named_icon.or(pin_icons.get(id)) } else { pin_icons.get(id) };
+        let icon = named_icon.or(pin_icon).cloned().or_else(|| {
+            let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+            for m in markers.iter().filter(|m| m.category == *id) {
+                if let Some(i) = &m.icon {
+                    *count.entry(i.as_str()).or_default() += 1;
+                }
+            }
+            count.into_iter().max_by_key(|(_, n)| *n).map(|(i, _)| i.to_string())
+        });
+        if let Some(i) = icon {
+            category_icons.insert(id, i);
+        }
+    }
+    let mut used: BTreeSet<String> = category_icons.values().cloned().collect();
+    for m in &mut markers {
+        m.icon = m.icon.take().filter(|i| category_icons.get(m.category.as_str()) != Some(i)).map(|i| {
+            used.insert(i.clone());
+            icons::path(&i)
+        });
+    }
+    std::fs::create_dir_all(&o.out).with_context(|| format!("creating {}", o.out.display()))?;
+    s.icons = pics.write(&used, &o.out)?;
     for m in &markers {
         *s.by_category.entry(m.category.clone()).or_default() += 1;
     }
@@ -297,7 +357,7 @@ pub fn build(o: &Options) -> Result<Summary> {
         categories: CATEGORIES
             .iter()
             .filter(|c| used.contains(c.0))
-            .map(|(id, name, color)| CategoryDef { id: (*id).into(), name: (*name).into(), color: Some((*color).into()), icon: None, icon_done: None, place: items::PLACES.contains(id) })
+            .map(|(id, name, color)| CategoryDef { id: (*id).into(), name: (*name).into(), color: Some((*color).into()), icon: category_icons.get(id).map(|f| icons::path(f)), icon_done: None, place: items::PLACES.contains(id) })
             .collect(),
         scenes: vec![SceneDef {
             id: MAP_SCENE.into(),
@@ -370,7 +430,7 @@ fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
     std::fs::write(path, serde_json::to_vec_pretty(v)?).with_context(|| format!("writing {}", path.display()))
 }
 
-fn write_png(img: &gameatlas_unity::Image, path: &Path) -> Result<()> {
+pub fn write_png(img: &gameatlas_unity::Image, path: &Path) -> Result<()> {
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.width, img.height);
     enc.set_color(png::ColorType::Rgba);

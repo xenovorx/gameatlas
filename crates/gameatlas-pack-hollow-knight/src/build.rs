@@ -1,6 +1,7 @@
 //! Build the pack: `manifest.json`, `markers.json`, `map.png`, `rooms.json` (for the collector) and
 //! `save_rules.toml`, from the game's `hollow_knight_Data` folder. The game files are only read.
 
+use crate::icons::{self, Icons};
 use crate::items::{self, CATEGORIES};
 use crate::level::{self, Level};
 use crate::map::{self, GameMap};
@@ -8,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use gameatlas_protocol::{CategoryDef, LayerDef, MarkerDef, North, PackManifest, SceneDef};
 use gameatlas_unity::{Assets, class};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const PACK_ID: &str = "hollow-knight";
@@ -35,6 +36,8 @@ pub struct Summary {
     pub rooms: usize,
     pub levels: usize,
     pub picture: [u32; 2],
+    /// Game pictures written to `icons/`.
+    pub icons: usize,
     pub warnings: Vec<String>,
 }
 
@@ -275,6 +278,35 @@ pub fn build(o: &Options) -> Result<Summary> {
     }
     s.markers = markers.len();
 
+    // The game's pictures for the markers.
+    let mut a = Assets::new();
+    a.add("globalgamemanagers.assets", ggm_assets.clone())?;
+    a.load(&data.join("resources.assets"))?;
+    let mut shared: Vec<PathBuf> = std::fs::read_dir(data)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("sharedassets") && n.ends_with(".assets")))
+        .collect();
+    shared.sort();
+    for p in &shared {
+        if let Err(e) = a.load(p) {
+            s.warnings.push(format!("{}: {e:#}", p.display()));
+        }
+    }
+    let icons = Icons::find(&a, &mut s.warnings);
+    let category_icons: BTreeMap<&str, String> = CATEGORIES.iter().filter_map(|(id, _, _)| Some((*id, icons.category(id)?))).collect();
+    let mut used: BTreeSet<String> = category_icons.values().cloned().collect();
+    for m in &mut markers {
+        if let Some(f) = icons.marker(&a, &m.category, &m.name)
+            && category_icons.get(m.category.as_str()) != Some(&f)
+        {
+            m.icon = Some(icons::path(&f));
+            used.insert(f);
+        }
+    }
+    std::fs::create_dir_all(&o.out).with_context(|| format!("creating {}", o.out.display()))?;
+    s.icons = icons.write(&a, &used, &o.out, &mut s.warnings)?;
+    drop(a);
+
     // Write.
     std::fs::create_dir_all(&o.out).with_context(|| format!("creating {}", o.out.display()))?;
     write_png(&picture, &o.out.join("map.png"))?;
@@ -287,7 +319,7 @@ pub fn build(o: &Options) -> Result<Summary> {
         categories: CATEGORIES
             .iter()
             .filter(|c| o.geo_rocks || c.0 != "geo_rock")
-            .map(|(id, name, color)| CategoryDef { id: (*id).into(), name: (*name).into(), color: Some((*color).into()), icon: None, icon_done: None, place: items::PLACES.contains(id) })
+            .map(|(id, name, color)| CategoryDef { id: (*id).into(), name: (*name).into(), color: Some((*color).into()), icon: category_icons.get(id).map(|f| icons::path(f)), icon_done: None, place: items::PLACES.contains(id) })
             .collect(),
         scenes: vec![SceneDef {
             id: MAP_SCENE.into(),
@@ -362,7 +394,7 @@ fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
     std::fs::write(path, serde_json::to_vec_pretty(v)?).with_context(|| format!("writing {}", path.display()))
 }
 
-fn write_png(img: &gameatlas_unity::Image, path: &Path) -> Result<()> {
+pub fn write_png(img: &gameatlas_unity::Image, path: &Path) -> Result<()> {
     let file = std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.width, img.height);
     enc.set_color(png::ColorType::Rgba);

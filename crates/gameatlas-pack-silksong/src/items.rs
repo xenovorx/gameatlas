@@ -124,7 +124,7 @@ mod tests {
     use super::*;
 
     fn linked(name: &str, script: &str, fields: Vec<(&str, Value)>) -> Linked {
-        Linked { name: name.into(), script: Some(script.into()), value: Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()) }
+        Linked { obj: gameatlas_unity::ObjRef { file: 0, path_id: 0 }, name: name.into(), script: Some(script.into()), value: Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect()) }
     }
 
     #[test]

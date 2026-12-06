@@ -51,6 +51,16 @@ fn rect_of(v: &Value, name: &str) -> Result<[f64; 4]> {
 }
 
 impl Assets {
+    /// Every loaded Sprite whose name passes `wanted`, with its name (for pack builders looking for icons).
+    pub fn sprites_named(&self, wanted: impl Fn(&str) -> bool) -> Vec<(ObjRef, String)> {
+        self.objects_of(class::SPRITE)
+            .filter_map(|s| {
+                let name = self.read(s).ok()?.str_of("m_Name").ok()?.to_string();
+                wanted(&name).then_some((s, name))
+            })
+            .collect()
+    }
+
     pub fn sprite(&self, s: ObjRef) -> Result<SpriteInfo> {
         let v = self.read(s)?;
         let name = v.str_of("m_Name")?.to_string();

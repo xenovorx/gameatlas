@@ -4,6 +4,7 @@
 
 pub mod build;
 pub mod fsm;
+pub mod icons;
 pub mod items;
 pub mod level;
 pub mod map;
