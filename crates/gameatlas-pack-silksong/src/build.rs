@@ -150,10 +150,11 @@ impl MarkerOut {
         {
             return false; // the same pickup in another state of the scene
         }
-        let mut id = id;
+        let base = id;
+        let mut id = base.clone();
         let mut n = 2;
         while !self.ids.insert(id.clone()) {
-            id = format!("{id} #{n}");
+            id = format!("{base} #{n}");
             n += 1;
         }
         self.markers.push(MarkerDef {
@@ -296,7 +297,7 @@ pub fn build(o: &Options) -> Result<Summary> {
         categories: CATEGORIES
             .iter()
             .filter(|c| used.contains(c.0))
-            .map(|(id, name, color)| CategoryDef { id: (*id).into(), name: (*name).into(), color: Some((*color).into()), icon: None, icon_done: None })
+            .map(|(id, name, color)| CategoryDef { id: (*id).into(), name: (*name).into(), color: Some((*color).into()), icon: None, icon_done: None, place: items::PLACES.contains(id) })
             .collect(),
         scenes: vec![SceneDef {
             id: MAP_SCENE.into(),
@@ -383,6 +384,16 @@ fn write_png(img: &gameatlas_unity::Image, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_marker_ids_get_one_number() {
+        let mut out = MarkerOut { markers: Vec::new(), ids: HashSet::new(), flags: HashSet::new() };
+        for _ in 0..3 {
+            out.push("Bone_01/Rosary".into(), "rosary", "Rosary".into(), [0.0, 0.0], None, false, String::new());
+        }
+        let ids: Vec<&str> = out.markers.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["Bone_01/Rosary", "Bone_01/Rosary #2", "Bone_01/Rosary #3"]);
+    }
 
     #[test]
     fn rules_load_in_the_collector() {

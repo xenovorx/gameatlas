@@ -20,6 +20,9 @@ pub struct Item {
 }
 
 /// Category id, name, colour (in display order).
+/// Categories that are map pins (places), not collectibles.
+pub const PLACES: &[&str] = &["bench", "stag", "tram", "spring"];
+
 pub const CATEGORIES: &[(&str, &str, &str)] = &[
     ("grub", "Grubs", "#9be36a"),
     ("mask_shard", "Mask shards", "#f4f4f4"),
@@ -137,7 +140,12 @@ pub fn classify(scene: &str, t: &Tracked) -> Option<Item> {
     if n.starts_with("Health Cocoon") {
         return simple("cocoon", "Lifeblood Cocoon");
     }
-    if let Some(vars) = &t.vars
+    // Without a PersistentBoolItem only an object that looks like a pickup counts: many NPC, door and scene-state
+    // FSMs only *check* a player bool (Quirrel and `hasWalljump`, the Abyss door and `hasKingsBrand`).
+    let last = t.path.rsplit('/').next().unwrap_or(&t.path);
+    let pickup_like = t.pbi.is_some() || last.contains("Shiny") || last.ends_with(" Get");
+    if pickup_like
+        && let Some(vars) = &t.vars
         && let Some((category, name, pd)) = shiny(vars)
     {
         // A pickup tracked by the scene is done when its object is; else by the player bool it sets.
@@ -213,6 +221,14 @@ mod tests {
         // A City Crest despite its trinket number.
         let t = tracked("Shiny Item", "Key Giver/Shiny Item", true, Some(vars(&[("Trinket Num", 9)], &[], &[("PD Bool Name", "hasCityKey")])));
         assert_eq!(classify("Crossroads_10", &t).unwrap().name, "City Crest");
+        // Crystal Heart: no PersistentBoolItem, a "… Get" object.
+        let t = tracked("Super Dash Get", "Super Dash Get", false, Some(vars(&[], &[], &[("PD Bool Name", "hasSuperDash")])));
+        assert_eq!(classify("Mines_31", &t).unwrap().flag.as_deref(), Some("pd:hasSuperDash"));
+        // An NPC or door FSM that only checks a player bool is not a pickup.
+        for (name, path) in [("Quirrel Station NPC", "Quirrel Station NPC"), ("Inspect Region", "_Props/abyss_door/Inspect Region")] {
+            let t = tracked(name, path, false, Some(vars(&[], &[], &[("PD Bool Name", "hasWalljump")])));
+            assert!(classify("X", &t).is_none(), "{path}");
+        }
         // An FSM with nothing to give is not a marker.
         assert!(classify("X", &tracked("Shiny", "Cornifer Card/Shiny", true, Some(vars(&[], &[], &[])))).is_none());
     }

@@ -228,7 +228,9 @@ pub fn newest_slot(dir: &Path) -> Option<(u8, SystemTime)> {
 #[derive(Default)]
 struct Saved {
     slot: Option<u8>,
+    /// The file as last read successfully; `failed` = as it was when a read last failed (logged once).
     stamp: Option<(SystemTime, u64)>,
+    failed: Option<(SystemTime, u64)>,
     flags: Vec<String>,
     counters: BTreeMap<String, i64>,
     respawn: Option<(String, String)>,
@@ -247,19 +249,24 @@ impl Saved {
         if stamp.is_none() || stamp == self.stamp {
             return changed;
         }
-        self.stamp = stamp;
         let read = tokio::task::spawn_blocking(move || team_cherry_save::read(&path)).await;
         match read.map_err(anyhow::Error::from).and_then(|r| r) {
             Ok(save) => {
+                // Only now: a file caught half-written is read again at the next poll, even if its stamp stays.
+                self.stamp = stamp;
+                self.failed = None;
                 self.flags = rules.flags(&save);
                 self.counters = rules.counters(&save);
                 self.respawn = rules.respawn(&save);
                 tracing::info!("{} save slot {n}: {} done", rules.game_id, self.flags.len());
                 true
             }
-            // Probably still being written: keep what we had; the next change is read again.
+            // Probably still being written: keep what we had and try again at the next poll.
             Err(e) => {
-                tracing::warn!("{e:#}");
+                if self.failed != stamp {
+                    tracing::warn!("{e:#}");
+                    self.failed = stamp;
+                }
                 changed
             }
         }
@@ -325,8 +332,12 @@ impl TeamCherryCollector {
     }
 
     /// The slot to read: the game's own while it runs, else the configured one, else the newest file.
-    fn current_slot(&self, live: Option<&Live>) -> (Option<u8>, Option<SystemTime>) {
-        let pick = live.filter(|l| l.is_live()).and_then(|l| l.slot).or(self.slot);
+    fn current_slot(&self, live: Option<&Live>, current: Option<u8>) -> (Option<u8>, Option<SystemTime>) {
+        let live = live.filter(|l| l.is_live());
+        // Slot 0 (the title menu) or anything outside 1–4 isn't a save: never read `user0.dat`; while the game
+        // runs, keep the slot shown until it reports a real one again.
+        let live_slot = live.and_then(|l| l.slot).filter(|n| (1..=4).contains(n));
+        let pick = live_slot.or_else(|| live.and(current)).or(self.slot);
         match pick {
             Some(n) => (Some(n), modified(&slot_path(&self.save_dir, n))),
             None => newest_slot(&self.save_dir).map_or((None, None), |(n, t)| (Some(n), Some(t))),
@@ -374,7 +385,7 @@ impl Collector for TeamCherryCollector {
                     Err(e) => tracing::debug!("{e:#}"),
                 }
             }
-            let (slot, time) = self.current_slot(live.as_ref());
+            let (slot, time) = self.current_slot(live.as_ref(), saved.slot);
             if check_save || slot != saved.slot {
                 save_time = time;
                 changed |= saved.refresh(&self.save_dir, slot, &self.rules).await;
@@ -527,6 +538,12 @@ grubs = "grubsCollected"
         std::fs::write(&telemetry, live.to_string()).unwrap();
         let f = next(&mut rx, |f| f.location.as_ref().is_some_and(|l| l.coords[0] == 9.5)).await;
         assert_eq!(f.location.unwrap().coords, [9.5, 0.0, -2.0]);
+
+        // Back in the title menu the mod sends slot 0: still slot 1's progress, no `user0.dat`.
+        let live = json!({"scene": "Crossroads_01", "x": 50.0, "y": 21.0, "slot": 0, "ts_ms": now_ms()});
+        std::fs::write(&telemetry, live.to_string()).unwrap();
+        let f = next(&mut rx, |f| f.location.as_ref().is_some_and(|l| l.coords[0] != 9.5)).await;
+        assert_eq!((f.session.profile_slot.as_deref(), f.progress.flags_set.len()), (Some("1"), 4));
 
         // An old live file (game closed): back to the save's bench.
         let live = json!({"scene": "Crossroads_01", "x": 1.0, "y": 1.0, "slot": 1, "ts_ms": 5});

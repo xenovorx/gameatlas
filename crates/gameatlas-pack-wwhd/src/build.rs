@@ -308,7 +308,7 @@ pub fn build(o: &Options) -> Result<Summary> {
     for (id, name, color, svg) in CATEGORIES {
         let icon = format!("icons/{id}.svg");
         write_svg(&o.out.join(&icon), svg)?;
-        categories.push(CategoryDef { id: id.to_string(), name: name.to_string(), color: Some(color.to_string()), icon: Some(icon), icon_done: None });
+        categories.push(CategoryDef { id: id.to_string(), name: name.to_string(), color: Some(color.to_string()), icon: Some(icon), icon_done: None, place: false });
     }
     let manifest = PackManifest {
         id: GAME_ID.into(),

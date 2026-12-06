@@ -303,6 +303,7 @@ fn cat(id: &str, name: &str, color: &str, icons: Option<(&str, &str)>) -> Catego
         color: Some(color.into()),
         icon: icons.map(|i| icon_path(i.0)),
         icon_done: icons.map(|i| icon_path(i.1)),
+        place: matches!(id, "place" | "exit"),
     }
 }
 

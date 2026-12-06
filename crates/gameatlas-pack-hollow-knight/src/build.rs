@@ -214,15 +214,16 @@ pub fn build(o: &Options) -> Result<Summary> {
             if item.category == "geo_rock" && !o.geo_rocks {
                 continue;
             }
+            // Placed first: an unplaced copy must not use up the flag of a placed one.
+            let Some((p, by_door)) = place(t.pos) else {
+                *s.unplaced.entry(l.scene.clone()).or_default() += 1;
+                continue;
+            };
             if let Some(f) = &item.flag
                 && !seen_flags.insert(f.clone())
             {
                 continue; // the same pickup twice (e.g. a battle's "completed" and "uncompleted" copies)
             }
-            let Some((p, by_door)) = place(t.pos) else {
-                *s.unplaced.entry(l.scene.clone()).or_default() += 1;
-                continue;
-            };
             s.by_door += usize::from(by_door);
             let mut id = format!("{}/{}", l.scene, t.path);
             let mut n = 2;
@@ -286,7 +287,7 @@ pub fn build(o: &Options) -> Result<Summary> {
         categories: CATEGORIES
             .iter()
             .filter(|c| o.geo_rocks || c.0 != "geo_rock")
-            .map(|(id, name, color)| CategoryDef { id: (*id).into(), name: (*name).into(), color: Some((*color).into()), icon: None, icon_done: None })
+            .map(|(id, name, color)| CategoryDef { id: (*id).into(), name: (*name).into(), color: Some((*color).into()), icon: None, icon_done: None, place: items::PLACES.contains(id) })
             .collect(),
         scenes: vec![SceneDef {
             id: MAP_SCENE.into(),

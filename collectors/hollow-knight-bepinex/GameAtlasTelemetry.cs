@@ -16,7 +16,7 @@ using UnityEngine;
 
 namespace GameAtlas
 {
-    [BepInPlugin("io.github.xenovorx.gameatlas.hollowknight", "GameAtlas telemetry", "0.1.0")]
+    [BepInPlugin("io.github.xenovorx.gameatlas.hollowknight", "GameAtlas telemetry", "0.1.1")]
     public class GameAtlasTelemetry : BaseUnityPlugin
     {
         const float Interval = 0.2f;
@@ -60,6 +60,11 @@ namespace GameAtlas
             return v.ToString("0.###", CultureInfo.InvariantCulture);
         }
 
+        static bool IsFinite(float v)
+        {
+            return !float.IsNaN(v) && !float.IsInfinity(v);
+        }
+
         static string Str(string s)
         {
             return "\"" + (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
@@ -79,6 +84,8 @@ namespace GameAtlas
             try
             {
                 Vector3 p = hero.transform.position;
+                // Mid scene change the position can be NaN or infinite, which isn't JSON: skip that sample.
+                if (!IsFinite(p.x) || !IsFinite(p.y)) return;
                 long ts = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
                 string tilemap = "";
                 if (gm.tilemap != null && gm.tilemap.width > 0)
@@ -86,15 +93,20 @@ namespace GameAtlas
                 string json = "{\"game\":\"hollow-knight\",\"scene\":" + Str(scene)
                     + ",\"x\":" + Num(p.x) + ",\"y\":" + Num(p.y)
                     + ",\"facing_right\":" + (hero.cState.facingRight ? "true" : "false")
-                    + ",\"slot\":" + gm.profileID
+                    + (gm.profileID > 0 ? ",\"slot\":" + gm.profileID : "") // 0 = the title menu: no save
                     + tilemap
                     + ",\"ts_ms\":" + ts + "}";
                 File.WriteAllText(tmpPath, json);
                 if (!File.Exists(outPath)) File.Move(tmpPath, outPath);
                 else
                 {
+                    // Wine/Proton can refuse the atomic replace while GameAtlas reads the file (IOException or
+                    // UnauthorizedAccessException): copy over it instead, and the next sample tries again.
                     try { File.Replace(tmpPath, outPath, null); }
-                    catch (IOException) { File.Copy(tmpPath, outPath, true); } // file systems without an atomic replace
+                    catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                    {
+                        File.Copy(tmpPath, outPath, true);
+                    }
                 }
                 warned = false;
             }

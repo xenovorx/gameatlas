@@ -5,6 +5,9 @@ use crate::bundles::Linked;
 use gameatlas_unity::Value;
 
 /// (id, name, colour)
+/// Categories that are map pins (places), not collectibles.
+pub const PLACES: &[&str] = &["bench", "bellway", "tube", "shop"];
+
 pub const CATEGORIES: &[(&str, &str, &str)] = &[
     ("mask_shard", "Mask Shards", "#f2f2f8"),
     ("spool", "Spool Fragments", "#c9a0ff"),

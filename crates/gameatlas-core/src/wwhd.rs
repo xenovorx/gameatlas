@@ -266,6 +266,9 @@ struct State {
     save_stamp: Option<(SystemTime, u64)>,
     save: Option<[SaveSlot; 3]>,
     live_stamp: Option<(SystemTime, u64)>,
+    /// Stamps of the last failed reads, so a bad file is logged once (it is still read again every poll).
+    save_failed: Option<(SystemTime, u64)>,
+    live_failed: Option<(SystemTime, u64)>,
     live: Option<Live>,
     live_at: Option<SystemTime>,
     /// The last Quest Log played, and Link's last place on the Great Sea.
@@ -286,27 +289,40 @@ impl State {
     fn refresh(&mut self, live_path: &Path, save_path: &Path) -> bool {
         let mut changed = false;
         let s = stamp(save_path);
+        // A stamp is kept only after a good read: a file caught mid-write (live.bin is written in place) is read
+        // again at the next poll, even when the write finished within the same mtime tick.
         if s.is_some() && s != self.save_stamp {
-            self.save_stamp = s;
             match std::fs::read(save_path).map_err(anyhow::Error::from).and_then(|raw| read_save(&raw)) {
                 Ok(slots) => {
+                    self.save_stamp = s;
+                    self.save_failed = None;
                     self.save = Some(slots);
                     changed = true;
                 }
-                // Probably being written: the next change is read again.
-                Err(e) => tracing::warn!("{}: {e:#}", save_path.display()),
+                Err(e) => {
+                    if self.save_failed != s {
+                        tracing::warn!("{}: {e:#}", save_path.display());
+                        self.save_failed = s;
+                    }
+                }
             }
         }
         let s = stamp(live_path);
         if s.is_some() && s != self.live_stamp {
-            self.live_stamp = s;
             match std::fs::read(live_path).map_err(anyhow::Error::from).and_then(|raw| Live::parse(&raw)) {
                 Ok(live) => {
+                    self.live_stamp = s;
+                    self.live_failed = None;
                     self.live_at = modified(live_path);
                     self.live = Some(live);
                     changed = true;
                 }
-                Err(e) => tracing::debug!("{}: {e:#}", live_path.display()),
+                Err(e) => {
+                    if self.live_failed != s {
+                        tracing::debug!("{}: {e:#}", live_path.display());
+                        self.live_failed = s;
+                    }
+                }
             }
         }
         changed

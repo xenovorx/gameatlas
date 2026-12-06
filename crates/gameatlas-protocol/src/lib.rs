@@ -200,6 +200,9 @@ pub struct CategoryDef {
     /// Picture for a collected marker (default: `icon`, dimmed with a tick).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_done: Option<String>,
+    /// Places to find your way (benches, stations, shops), not things to collect: not counted in "N left".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub place: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

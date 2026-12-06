@@ -7,11 +7,17 @@
 *.utoc
 *.ucas
 *.pak
+packs/oot-longshot/
 packs/stellar-blade/
 packs/wwhd/
+packs/hollow-knight/
 live.bin
 location_data.yaml
 packs/silksong/
 user[0-9].dat
+user[0-9]_*.dat
+*.bundle
+*.assets
+*.resS
 collectors/*/bin/
 collectors/*/obj/

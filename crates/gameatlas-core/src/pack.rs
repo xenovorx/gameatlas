@@ -101,7 +101,17 @@ pub fn discover_packs(packs_dir: &Path) -> Result<Vec<Pack>> {
             Err(e) => tracing::warn!("skipping pack {}: {e:#}", dir.display()),
         }
     }
-    packs.sort_by(|a, b| a.id().cmp(b.id()));
+    // Two folders with the same pack id (e.g. a backup copy `silksong.bak` beside `silksong`): keep the one whose
+    // folder is named like the id, else the first by folder name, and say so: which one was used is otherwise a guess.
+    let named_like_id = |p: &Pack| p.dir.file_name().is_some_and(|n| n == p.id());
+    packs.sort_by(|a, b| a.id().cmp(b.id()).then(named_like_id(b).cmp(&named_like_id(a))).then(a.dir.cmp(&b.dir)));
+    packs.dedup_by(|dup, kept| {
+        let same = dup.id() == kept.id();
+        if same {
+            tracing::warn!("pack `{}` is in two folders: using {}, ignoring {}", kept.id(), kept.dir.display(), dup.dir.display());
+        }
+        same
+    });
     Ok(packs)
 }
 
@@ -111,6 +121,22 @@ mod tests {
 
     fn demo_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/demo")
+    }
+
+    #[test]
+    fn a_backup_copy_of_a_pack_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        for (folder, name) in [("demo.bak", "Old copy"), ("demo", "Current"), ("a-copy", "Other copy")] {
+            let to = dir.path().join(folder);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::copy(demo_dir().join("markers.json"), to.join("markers.json")).unwrap();
+            let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(demo_dir().join("manifest.json")).unwrap()).unwrap();
+            m["name"] = name.into();
+            std::fs::write(to.join("manifest.json"), m.to_string()).unwrap();
+        }
+        let packs = discover_packs(dir.path()).unwrap();
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].bundle.manifest.name, "Current");
     }
 
     #[test]

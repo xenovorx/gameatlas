@@ -1,6 +1,7 @@
 //! Every game on this PC behind one address: one hub and collector per game, each game's page under
 //! `/g/<id>/`, the game list at `/`, and which game is being played now.
 
+use crate::address::{PublicUrl, QrCache};
 use crate::config::{CollectorConfig, GameConfig, valid_id};
 use crate::{AppState, NowPlaying, router, spawn_slot_follower};
 use anyhow::{Context, Result};
@@ -16,7 +17,6 @@ use gameatlas_core::{
     FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, Pack, SaveRules, StellarBladeCollector,
     TeamCherryCollector, TeamCherryRules, WaypointStore, WwhdCollector, load_pack, longshot, now_ms, spawn_collector, team_cherry, wwhd,
 };
-use gameatlas_protocol::Source;
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,8 +41,8 @@ pub struct Games {
 struct Inner {
     games: Vec<Game>,
     /// The address phones open (`http://<LAN IP>:<port>/`).
-    url: String,
-    qr_svg: String,
+    url: PublicUrl,
+    qr: QrCache,
     live_for_ms: u64,
     now_playing: Arc<watch::Sender<Option<NowPlaying>>>,
 }
@@ -50,8 +50,8 @@ struct Inner {
 impl Games {
     /// Set up one hub per game (its pack from `packs`, or from the game's `pack_path`), start every collector,
     /// the slot followers and the now-playing tracker.
-    pub fn start(configs: &[GameConfig], packs: Vec<Pack>, store: Option<WaypointStore>, url: String) -> Result<Self> {
-        Self::start_with(configs, packs, store, url, LIVE_FOR_MS)
+    pub fn start(configs: &[GameConfig], packs: Vec<Pack>, store: Option<WaypointStore>, url: impl Into<PublicUrl>) -> Result<Self> {
+        Self::start_with(configs, packs, store, url.into(), LIVE_FOR_MS)
     }
 
     /// [`Games::start`] with another live window (tests).
@@ -59,10 +59,21 @@ impl Games {
         configs: &[GameConfig],
         mut packs: Vec<Pack>,
         store: Option<WaypointStore>,
-        url: String,
+        url: PublicUrl,
         live_for_ms: u64,
     ) -> Result<Self> {
-        for c in configs {
+        // Each id becomes a route (`/g/<id>/`): one that can't (a pack folder named oddly) is left out, not a crash.
+        let configs: Vec<&GameConfig> = configs
+            .iter()
+            .filter(|c| {
+                let ok = valid_id(&c.pack);
+                if !ok {
+                    tracing::warn!("game `{}` left out: an id may only hold letters, digits, -, _ and .", c.pack);
+                }
+                ok
+            })
+            .collect();
+        for c in &configs {
             if let Some(dir) = &c.pack_path {
                 let p = load_pack(dir).with_context(|| format!("loading pack {}", dir.display()))?;
                 if p.id() != c.pack {
@@ -75,7 +86,7 @@ impl Games {
         let packs = Arc::new(packs);
         let now_playing = Arc::new(watch::channel(None).0);
         let mut games = Vec::new();
-        for c in configs {
+        for c in &configs {
             let active = packs.iter().position(|p| p.id() == c.pack);
             let pack = active.map(|i| &packs[i]);
             if pack.is_none() {
@@ -91,7 +102,7 @@ impl Games {
             };
             let initial = gameatlas_protocol::WaypointState { game_id: game_id.clone(), ..initial };
             let hub = Hub::new(initial);
-            spawn_game_collector(&c.collector, pack, &hub, &url)?;
+            spawn_game_collector(&c.pack, &c.collector, pack, &hub, &url)?;
             let mut state = AppState::with_packs(hub, packs.clone(), active, store.clone());
             state.now_playing = now_playing.clone();
             spawn_slot_follower(state.clone());
@@ -99,8 +110,7 @@ impl Games {
             tracing::info!("game {} ({name}): collector {}", c.pack, c.collector.name());
             games.push(Game { id: c.pack.clone(), name, collector: c.collector.name(), state });
         }
-        let qr_svg = qr_svg(&url);
-        let me = Self { inner: Arc::new(Inner { games, url, qr_svg, live_for_ms, now_playing }) };
+        let me = Self { inner: Arc::new(Inner { games, url, qr: QrCache::default(), live_for_ms, now_playing }) };
         spawn_now_playing(me.clone());
         Ok(me)
     }
@@ -109,8 +119,9 @@ impl Games {
         &self.inner.games
     }
 
-    pub fn url(&self) -> &str {
-        &self.inner.url
+    /// The address phones open, as it is now.
+    pub fn url(&self) -> String {
+        self.inner.url.get()
     }
 
     /// The game being played now, as last worked out by the tracker.
@@ -143,15 +154,9 @@ impl Games {
     }
 }
 
-/// When the hub's latest frame was sampled, if it was live (not a save read). The sample time never counts later
-/// than when it arrived, so a clock ahead or a file from yesterday can't make a game look played.
+/// When the game last sent a live frame (not a save read); kept after the game closes, for "played X ago".
 fn live_time(hub: &Hub) -> Option<u64> {
-    let f = hub.latest()?;
-    if f.source == Source::SaveWatcher {
-        return None;
-    }
-    let arrived = hub.published_ms();
-    Some(if f.ts_ms > 0 { f.ts_ms.min(arrived) } else { arrived })
+    hub.last_live_ms()
 }
 
 /// The game played now: the one shown stays while it is live (two games sending at once don't flip back and
@@ -181,8 +186,7 @@ fn spawn_now_playing(games: Games) -> tokio::task::JoinHandle<()> {
     })
 }
 
-fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub, url: &str) -> Result<()> {
-    let id = pack.map(|p| p.id().to_string()).unwrap_or_default();
+fn spawn_game_collector(id: &str, c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub, url: &PublicUrl) -> Result<()> {
     match c {
         CollectorConfig::None => {}
         CollectorConfig::Mock => {
@@ -215,10 +219,22 @@ fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub, url
             spawn_collector(StellarBladeCollector::new(telemetry_file, save_dir, *slot).with_rules(rules), hub.clone());
         }
         CollectorConfig::TeamCherry { game, telemetry_file, save_dir, slot } => {
+            // Without its pack this one game has no collector; the other games carry on.
             let Some(p) = pack else {
-                anyhow::bail!("{id}: no pack: build one with gameatlas-pack-{game} (the collector needs its save_rules.toml and rooms.json)")
+                tracing::warn!("{id}: no live data: build its pack with gameatlas-pack-{game} (the collector needs save_rules.toml and rooms.json)");
+                return Ok(());
             };
-            let rules = TeamCherryRules::load(&p.dir)?.with_context(|| format!("{id}: the pack has no save_rules.toml"))?;
+            let rules = match TeamCherryRules::load(&p.dir) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    tracing::warn!("{id}: the pack has no save_rules.toml: no live data (build the pack again)");
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::warn!("{id}: {e:#}: no live data");
+                    return Ok(());
+                }
+            };
             let rooms = team_cherry::Rooms::load(&p.dir)?.unwrap_or_else(|| {
                 tracing::warn!("{id}: the pack has no rooms.json: no position unless the mod sends map_x/map_y");
                 Default::default()
@@ -237,10 +253,7 @@ fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub, url
             if *qr {
                 match live.parent().filter(|d| d.is_dir()) {
                     None => tracing::warn!("{id}: no Phone Map QR mod folder for {}: in-game QR not written", live.display()),
-                    Some(mod_data) => match crate::wwhd_qr::publish(url, mod_data) {
-                        Ok(name) => tracing::info!("{id}: in-game QR {name} in {}", mod_data.display()),
-                        Err(e) => tracing::warn!("{id}: in-game QR: {e:#}"),
-                    },
+                    Some(mod_data) => spawn_wwhd_qr(id.to_string(), url.clone(), mod_data.to_path_buf()),
                 }
             }
             spawn_collector(WwhdCollector::new(live, save).with_stages(stages).with_slot(*slot), hub.clone());
@@ -249,21 +262,27 @@ fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub, url
     Ok(())
 }
 
-fn qr_svg(url: &str) -> String {
-    use qrcode::{QrCode, render::svg};
-    match QrCode::new(url.as_bytes()) {
-        Ok(code) => code
-            .render::<svg::Color>()
-            .min_dimensions(320, 320)
-            .dark_color(svg::Color("#000000"))
-            .light_color(svg::Color("#ffffff"))
-            .quiet_zone(true)
-            .build(),
-        Err(e) => {
-            tracing::warn!("QR code: {e}");
-            String::new()
+/// Keep the in-game QR on this server's current address: written at start, and again when the LAN address
+/// changes (checked every 30 s).
+fn spawn_wwhd_qr(id: String, url: PublicUrl, mod_data: std::path::PathBuf) {
+    tokio::spawn(async move {
+        let mut written: Option<String> = None;
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let now = url.get();
+            if written.as_deref() == Some(now.as_str()) {
+                continue;
+            }
+            match crate::wwhd_qr::publish(&now, &mod_data) {
+                Ok(name) => {
+                    tracing::info!("{id}: in-game QR {name} ({now}) in {}", mod_data.display());
+                    written = Some(now);
+                }
+                Err(e) => tracing::warn!("{id}: in-game QR: {e:#}"),
+            }
         }
-    }
+    });
 }
 
 /// The whole server: `/` the game list, `/api/games`, `/qr.svg`, and each game under `/g/<id>/`.
@@ -274,7 +293,6 @@ pub fn hub_router(games: Games) -> Router {
         .route("/qr.svg", get(qr))
         .with_state(games.clone());
     for g in games.list() {
-        debug_assert!(valid_id(&g.id));
         // `nest` doesn't match the bare `/g/<id>/` (an empty tail), so the page gets its own route.
         r = r
             .route(&format!("/g/{}/", g.id), get(|| async { crate::web_file("index.html") }))
@@ -288,11 +306,11 @@ async fn games_page() -> Response {
 }
 
 async fn qr(State(games): State<Games>) -> Response {
-    if games.inner.qr_svg.is_empty() {
+    let svg = games.inner.qr.svg(&games.url());
+    if svg.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-cache")], Body::from(games.inner.qr_svg.clone()))
-        .into_response()
+    ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "no-cache")], Body::from(svg)).into_response()
 }
 
 #[derive(Serialize)]
@@ -457,6 +475,34 @@ mod tests {
         let (s, h, body) = get(&app, "/qr.svg").await;
         assert_eq!((s, h[header::CONTENT_TYPE].to_str().unwrap()), (StatusCode::OK, "image/svg+xml"));
         assert!(String::from_utf8_lossy(&body).contains("<svg"));
+    }
+
+    #[tokio::test]
+    async fn a_game_without_its_pack_or_with_a_bad_id_leaves_the_others_running() {
+        let packs = two_packs();
+        let dir = tempfile::tempdir().unwrap();
+        let games = vec![
+            GameConfig { pack: "demo".into(), pack_path: None, collector: CollectorConfig::Mock },
+            // A Hollow Knight game whose pack isn't built yet: its page, no collector.
+            GameConfig {
+                pack: "hollow-knight".into(),
+                pack_path: None,
+                collector: CollectorConfig::TeamCherry {
+                    game: "hollow-knight",
+                    telemetry_file: dir.path().join("hk.json"),
+                    save_dir: dir.path().to_path_buf(),
+                    slot: None,
+                },
+            },
+            // An id that can't be an address (no-config mode takes pack folder names as they are).
+            GameConfig { pack: "bad/{id}".into(), pack_path: None, collector: CollectorConfig::None },
+        ];
+        let g = Games::start(&games, discover_packs(packs.path()).unwrap(), None, "http://192.0.2.7:8791/").unwrap();
+        let ids: Vec<&str> = g.list().iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, ["demo", "hollow-knight"]);
+        let app = hub_router(g);
+        assert_eq!(get(&app, "/g/hollow-knight/").await.0, StatusCode::OK);
+        until(async || get_json(&app, "/g/demo/api/state").await["frame"]["game_id"] == "demo").await;
     }
 
     fn frame(game: &str, source: &str) -> TelemetryFrame {

@@ -7,8 +7,9 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use gameatlas_core::{WaypointStore, discover_packs, load_pack, longshot, stellar_blade};
+use gameatlas_server::address::PublicUrl;
 use gameatlas_server::{CollectorConfig, Config, GameConfig, Games, hub_router};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -80,14 +81,6 @@ fn data_dir() -> PathBuf {
         };
     }
     PathBuf::from(".gameatlas")
-}
-
-/// The address other devices on the LAN reach this PC at (no packet is sent).
-fn lan_ip() -> Option<IpAddr> {
-    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("192.0.2.1:9").ok()?;
-    let ip = s.local_addr().ok()?.ip();
-    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }
 
 fn print_qr(url: &str) {
@@ -200,14 +193,11 @@ async fn main() -> Result<()> {
 
     let port = args.port.or(config.port).unwrap_or(8791);
     let bind = args.bind.or(config.bind).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    let host = if bind.is_unspecified() { lan_ip().unwrap_or(IpAddr::from([127, 0, 0, 1])) } else { bind };
-    let url = match host {
-        IpAddr::V6(v6) => format!("http://[{v6}]:{port}/"),
-        IpAddr::V4(v4) => format!("http://{v4}:{port}/"),
-    };
+    let public = PublicUrl::for_bind(bind, port);
+    let url = public.get();
 
     let state_dir = args.state_dir.clone().or_else(|| config.state_dir.clone()).unwrap_or_else(|| data_dir().join("state"));
-    let games = Games::start(&games, packs, Some(WaypointStore::new(state_dir)), url.clone())?;
+    let games = Games::start(&games, packs, Some(WaypointStore::new(state_dir)), public)?;
     if games.list().is_empty() {
         tracing::warn!("no games: build a Map Pack, or pass --mock, --longshot, --stellar-blade or --telemetry-file (Wind Waker HD: config.toml)");
     }

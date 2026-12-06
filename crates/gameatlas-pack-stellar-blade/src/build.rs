@@ -669,6 +669,7 @@ pub fn build(opt: &Options) -> Result<Summary> {
             color: Some(color.into()),
             icon: category_icon(id).map(icon_path).filter(|i| written.contains(i)),
             icon_done: None,
+            place: false,
         })
         .collect();
     summary.scenes = scenes.len();

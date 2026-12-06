@@ -107,7 +107,7 @@ function category(id) { return (ui.pack.manifest.categories || []).find((c) => c
 function floorKey(f) { return f == null ? "" : f; }
 function playerScene() { const l = ui.frame && ui.frame.location; return l ? l.scene_id : null; }
 
-const isPlace = (m) => m.category === "place" || m.category === "exit";
+const isPlace = (m) => m.category === "place" || m.category === "exit" || !!category(m.category).place;
 /** Collectibles count toward "found"; places and exits don't. */
 const isCollectible = (m) => !isPlace(m);
 function gameDone(m) {
@@ -222,7 +222,12 @@ function render(force) {
       L.imageOverlay(assetUrl(p.image), layerBounds(p), { pane: "maps" }))).addTo(map);
     // Big worlds (a whole sea in game units) need to zoom out further than the usual -6.
     map.setMinZoom(-30);
-    map.setMinZoom(Math.min(-6, Math.floor(map.getBoundsZoom(bounds)) - 1));
+    map.setMaxZoom(30); // getBoundsZoom is clamped to both limits: lift them before measuring
+    const fitZoom = map.getBoundsZoom(bounds);
+    map.setMinZoom(Math.min(-6, Math.floor(fitZoom) - 1));
+    // Small worlds (a map in map units, e.g. Hollow Knight's ~43 units wide at 100 px each) need to zoom in
+    // further than the usual 6 to reach the picture's own detail.
+    map.setMaxZoom(Math.max(6, Math.ceil(fitZoom) + 6));
     map.setMaxBounds(bounds.pad(0.5));
     if (sceneChanged || !ui.layerId || force) {
       map.fitBounds(bounds, { animate: false });

@@ -172,7 +172,9 @@ pub fn scan(a: &Assets, file: usize, scene: &str, scenes: &HashSet<String>) -> R
         {
             level.gates.push(Gate { target, entry, pos });
         }
-        if pbi.is_some() || geo_rock {
+        // FSM variables too: some pickups have no PersistentBoolItem and are done by the player bool they set
+        // (`pd:<bool>`, e.g. Grubberfly's Elegy). `items::classify` drops the FSMs that aren't pickups.
+        if pbi.is_some() || geo_rock || vars.is_some() {
             level.tracked.push(Tracked { name: g.name.clone(), path: o.path.clone(), pos, pbi, geo_rock, vars });
         }
     }

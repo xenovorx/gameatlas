@@ -25,6 +25,7 @@
 //! The waypoints shown (and broadcast) follow the save slot of the latest frame: when the game reports another
 //! slot, [`spawn_slot_follower`] loads that slot's `waypoints.json`.
 
+pub mod address;
 pub mod config;
 pub mod games;
 pub mod wwhd_qr;
