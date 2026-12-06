@@ -9,6 +9,7 @@ pub mod pack;
 pub mod stellar_blade;
 pub mod stellar_blade_save;
 pub mod waypoints;
+pub mod team_cherry;
 pub mod team_cherry_save;
 pub mod wwhd;
 
@@ -18,6 +19,7 @@ pub use longshot::{LongshotCollector, LongshotRules};
 pub use pack::{Pack, discover_packs, load_pack};
 pub use stellar_blade::StellarBladeCollector;
 pub use stellar_blade_save::SaveRules;
+pub use team_cherry::{TeamCherryCollector, TeamCherryRules};
 pub use waypoints::WaypointStore;
 pub use wwhd::WwhdCollector;
 

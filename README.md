@@ -132,6 +132,32 @@ and one map per indoor stage with its floors. The island and floor pictures stil
 builders (`--art`: their output folder), which draw them from the same game files; without `--art` the pack has
 markers on a plain sea only. The pack holds game data: don't share it.
 
+## Hollow Knight
+
+The live position comes from a small BepInEx 5 plugin (`collectors/hollow-knight-bepinex/`, no Modding API needed, so
+it works on the Unity 6 patches); what is done comes from the save (`userN.dat`).
+
+```toml
+[[game]]
+pack = "hollow-knight"
+collector = "hollow-knight"
+telemetry_file = "~/.local/share/gameatlas/telemetry/hollow-knight.json"
+save_dir = "<Steam>/steamapps/compatdata/367520/pfx/drive_c/users/steamuser/AppData/LocalLow/Team Cherry/Hollow Knight"
+# slot = 4   # else the slot the game plays, else the newest userN.dat
+```
+
+Build the pack from your own copy of the game (only read; about 2 s):
+
+```sh
+gameatlas-pack-hollow-knight build --data "<Hollow Knight>/hollow_knight_Data" \
+  --out ~/.local/share/gameatlas/packs/hollow-knight
+```
+
+One map, the in-game map composed from its room pictures, with the grubs, mask shards, vessel fragments, charms,
+relics, keys, chests, Whispering Roots, cocoons and the map's own bench/stag/tram pins, each placed by the game's
+compass formula and ticked from the save. While the game is closed the Knight is shown at the bench the save respawns
+at. The pack holds game data: don't share it.
+
 ## Pins and waypoint
 
 Long-press the map (right-click on a computer), or tap 📍 and then the map, to drop a pin: pick a symbol, add a label,
@@ -147,14 +173,15 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 | Path | What |
 |---|---|
 | `crates/gameatlas-protocol` | JSON contracts: `TelemetryFrame`, `WaypointState`, `PackManifest`, `LayerDef`, `MarkerDef` |
-| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file, Longshot, Stellar Blade, Wind Waker HD), pack loader, waypoint store, Team Cherry save decoder (Hollow Knight, Silksong) |
+| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file, Longshot, Stellar Blade, Wind Waker HD, Hollow Knight), pack loader, waypoint store, Team Cherry save decoder (Hollow Knight, Silksong) |
 | `crates/gameatlas-server` | `axum` HTTP + WebSocket server and the `gameatlas` binary; embeds `web/` |
 | `web/` | Plain HTML/CSS/JS + Leaflet 1.9.4 (`CRS.Simple`), no build step |
 | `crates/gameatlas-pack-oot-longshot` | Builds the Longshot pack from the player's romfs (zstd + dictionaries, SARC, BYML, Switch 2 BNTX/ASTC) |
 | `crates/gameatlas-pack-stellar-blade` | Builds the Stellar Blade pack (IoStore + Oodle, zen packages, `.usmap` properties, `.pak`/`.locres` texts) |
 | `crates/gameatlas-pack-wwhd` | Builds the Wind Waker HD pack (Yaz0, SARC, BFRES external files, stage/room actor lists) |
+| `crates/gameatlas-pack-hollow-knight` | Builds the Hollow Knight pack (in-game map rooms and pins, scene objects, PlayMaker FSM variables) |
 | `crates/gameatlas-unity` | Reads Unity player files for pack builders (SerializedFile, UnityFS bundles, type trees, transforms, sprites, textures) |
-| `collectors/` | Game-side mods: Stellar Blade (UE4SS Lua), Wind Waker HD (*Phone Map QR*, C guest mod) |
+| `collectors/` | Game-side mods: Stellar Blade (UE4SS Lua), Wind Waker HD (*Phone Map QR*, C guest mod), Hollow Knight (BepInEx 5 plugin) |
 | `packs/demo` | A small pack drawn for this repo (no game assets) |
 
 ## API

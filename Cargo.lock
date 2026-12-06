@@ -557,6 +557,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gameatlas-pack-hollow-knight"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "gameatlas-core",
+ "gameatlas-protocol",
+ "gameatlas-unity",
+ "png",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "gameatlas-pack-oot-longshot"
 version = "0.1.0"
 dependencies = [

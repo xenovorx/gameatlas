@@ -14,7 +14,7 @@ use axum::{
 };
 use gameatlas_core::{
     FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, Pack, SaveRules, StellarBladeCollector,
-    WaypointStore, WwhdCollector, load_pack, longshot, now_ms, spawn_collector, wwhd,
+    TeamCherryCollector, TeamCherryRules, WaypointStore, WwhdCollector, load_pack, longshot, now_ms, spawn_collector, team_cherry, wwhd,
 };
 use gameatlas_protocol::Source;
 use serde::Serialize;
@@ -213,6 +213,17 @@ fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub, url
                 None => SaveRules::default(),
             };
             spawn_collector(StellarBladeCollector::new(telemetry_file, save_dir, *slot).with_rules(rules), hub.clone());
+        }
+        CollectorConfig::TeamCherry { telemetry_file, save_dir, slot } => {
+            let Some(p) = pack else {
+                anyhow::bail!("{id}: no pack: build one with gameatlas-pack-hollow-knight (the collector needs its save_rules.toml and rooms.json)")
+            };
+            let rules = TeamCherryRules::load(&p.dir)?.with_context(|| format!("{id}: the pack has no save_rules.toml"))?;
+            let rooms = team_cherry::Rooms::load(&p.dir)?.unwrap_or_else(|| {
+                tracing::warn!("{id}: the pack has no rooms.json: no position unless the mod sends map_x/map_y");
+                Default::default()
+            });
+            spawn_collector(TeamCherryCollector::new(telemetry_file, save_dir, *slot, rules, rooms), hub.clone());
         }
         CollectorConfig::Wwhd { live, save, slot, qr } => {
             let stages = match pack {

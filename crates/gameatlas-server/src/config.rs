@@ -20,9 +20,17 @@
 //! collector = "wwhd"
 //! port_dir = "~/Games/ZeldaWWHDRecomp"   # a portable port folder, or `live` + `save` (AppImage installs)
 //! # qr = false                           # don't write the in-game QR (Phone Map QR mod)
+//!
+//! [[game]]
+//! pack = "hollow-knight"
+//! collector = "hollow-knight"
+//! telemetry_file = "~/.local/share/gameatlas/telemetry/hollow-knight.json"   # written by the BepInEx mod
+//! save_dir = "~/.../LocalLow/Team Cherry/Hollow Knight"                      # the userN.dat folder
+//! # slot = 4                                                                 # else the game's, else the newest
 //! ```
 //!
-//! `collector` is one of `longshot`, `stellar-blade`, `wwhd`, `telemetry-file`, `mock` or `none` (just the map). Every
+//! `collector` is one of `longshot`, `stellar-blade`, `wwhd`, `hollow-knight`, `telemetry-file`, `mock` or `none` (just
+//! the map). Every
 //! collector runs all the time: one whose game is closed just waits. Paths may start with `~/`.
 
 use anyhow::{Context, Result, bail};
@@ -85,6 +93,11 @@ impl TryFrom<RawGame> for GameConfig {
                 save_dir: need(r.save_dir.clone(), "save_dir")?,
                 slot: r.slot,
             },
+            "hollow-knight" => CollectorConfig::TeamCherry {
+                telemetry_file: need(r.telemetry_file.clone(), "telemetry_file")?,
+                save_dir: need(r.save_dir.clone(), "save_dir")?,
+                slot: r.slot,
+            },
             "wwhd" => {
                 let (live, save) = match (&r.port_dir, &r.live, &r.save) {
                     (Some(dir), None, None) => gameatlas_core::wwhd::port_paths(dir),
@@ -95,17 +108,20 @@ impl TryFrom<RawGame> for GameConfig {
             }
             other => {
                 return Err(format!(
-                    "game `{}`: unknown collector `{other}` (longshot, stellar-blade, wwhd, telemetry-file, mock, none)",
+                    "game `{}`: unknown collector `{other}` (longshot, stellar-blade, wwhd, hollow-knight, telemetry-file, mock, none)",
                     r.pack
                 ));
             }
         };
         let used = |key: &str| match key {
             "socket" => matches!(collector, CollectorConfig::Longshot { .. }),
-            "telemetry_file" => matches!(collector, CollectorConfig::TelemetryFile { .. } | CollectorConfig::StellarBlade { .. }),
-            "slot" => matches!(collector, CollectorConfig::StellarBlade { .. } | CollectorConfig::Wwhd { .. }),
+            "telemetry_file" => matches!(
+                collector,
+                CollectorConfig::TelemetryFile { .. } | CollectorConfig::StellarBlade { .. } | CollectorConfig::TeamCherry { .. }
+            ),
+            "slot" => matches!(collector, CollectorConfig::StellarBlade { .. } | CollectorConfig::Wwhd { .. } | CollectorConfig::TeamCherry { .. }),
             "port_dir" | "live" | "save" | "qr" => matches!(collector, CollectorConfig::Wwhd { .. }),
-            _ => matches!(collector, CollectorConfig::StellarBlade { .. }), // save_dir
+            _ => matches!(collector, CollectorConfig::StellarBlade { .. } | CollectorConfig::TeamCherry { .. }), // save_dir
         };
         for (key, given) in [
             ("socket", r.socket.is_some()),
@@ -147,6 +163,9 @@ pub enum CollectorConfig {
     /// The Wind Waker HD recomp: the Phone Map QR mod's `live.bin` and the save (`cking.sav`); `qr` also writes
     /// the in-game QR for this server's address.
     Wwhd { live: PathBuf, save: PathBuf, slot: Option<u8>, qr: bool },
+    /// Hollow Knight: the BepInEx mod's telemetry file and the save folder (`userN.dat`); the pack's
+    /// `save_rules.toml` and `rooms.json` say how to read them.
+    TeamCherry { telemetry_file: PathBuf, save_dir: PathBuf, slot: Option<u8> },
 }
 
 impl CollectorConfig {
@@ -158,6 +177,7 @@ impl CollectorConfig {
             Self::Longshot { .. } => "longshot",
             Self::StellarBlade { .. } => "stellar-blade",
             Self::Wwhd { .. } => "wwhd",
+            Self::TeamCherry { .. } => "hollow-knight",
         }
     }
 }
@@ -213,6 +233,11 @@ impl Config {
             {
                 bail!("game `{}`: slot must be 0-99", g.pack);
             }
+            if let CollectorConfig::TeamCherry { slot: Some(s), .. } = g.collector
+                && !(1..=4).contains(&s)
+            {
+                bail!("game `{}`: the Hollow Knight slot must be 1-4", g.pack);
+            }
             if let CollectorConfig::Wwhd { slot: Some(s), .. } = g.collector
                 && s > 2
             {
@@ -233,7 +258,7 @@ impl Config {
             match &mut g.collector {
                 CollectorConfig::TelemetryFile { telemetry_file } => *telemetry_file = expand_tilde(telemetry_file),
                 CollectorConfig::Longshot { socket: Some(s) } => *s = expand_tilde(s),
-                CollectorConfig::StellarBlade { telemetry_file, save_dir, .. } => {
+                CollectorConfig::StellarBlade { telemetry_file, save_dir, .. } | CollectorConfig::TeamCherry { telemetry_file, save_dir, .. } => {
                     *telemetry_file = expand_tilde(telemetry_file);
                     *save_dir = expand_tilde(save_dir);
                 }
@@ -305,13 +330,28 @@ mod tests {
             live = "/cfg/live.bin"
             save = "/save/cking.sav"
             qr = false
+
+            [[game]]
+            pack = "hollow-knight"
+            collector = "hollow-knight"
+            telemetry_file = "/t/hollow-knight.json"
+            save_dir = "/LocalLow/Team Cherry/Hollow Knight"
+            slot = 4
             "#,
         )
         .unwrap();
         assert_eq!((c.port, c.bind.unwrap().to_string().as_str()), (Some(8800), "127.0.0.1"));
         assert!(!c.packs_dir.unwrap().starts_with("~"));
         let kinds: Vec<_> = c.games.iter().map(|g| g.collector.name()).collect();
-        assert_eq!(kinds, ["longshot", "stellar-blade", "mock", "telemetry-file", "none", "wwhd", "wwhd"]);
+        assert_eq!(kinds, ["longshot", "stellar-blade", "mock", "telemetry-file", "none", "wwhd", "wwhd", "hollow-knight"]);
+        assert_eq!(
+            c.games[7].collector,
+            CollectorConfig::TeamCherry {
+                telemetry_file: "/t/hollow-knight.json".into(),
+                save_dir: "/LocalLow/Team Cherry/Hollow Knight".into(),
+                slot: Some(4)
+            }
+        );
         assert_eq!(c.games[0].collector, CollectorConfig::Longshot { socket: Some("/games/Longshot/game".into()) });
         assert!(matches!(c.games[1].collector, CollectorConfig::StellarBlade { slot: Some(3), .. }));
         assert_eq!(c.games[3].pack_path.as_deref(), Some(Path::new("/somewhere/other")));
@@ -334,6 +374,9 @@ mod tests {
             "[[game]]\npack = \"../x\"",
             "prot = 1",
             "[[game]]\npack = \"w\"\ncollector = \"wwhd\"", // no paths
+            "[[game]]\npack = \"h\"\ncollector = \"hollow-knight\"\ntelemetry_file = \"/t\"", // no save_dir
+            "[[game]]\npack = \"h\"\ncollector = \"hollow-knight\"\ntelemetry_file = \"/t\"\nsave_dir = \"/s\"\nslot = 5",
+            "[[game]]\npack = \"h\"\ncollector = \"hollow-knight\"\ntelemetry_file = \"/t\"\nsave_dir = \"/s\"\nqr = true",
             "[[game]]\npack = \"w\"\ncollector = \"wwhd\"\nport_dir = \"/p\"\nlive = \"/l\"", // both kinds
             "[[game]]\npack = \"w\"\ncollector = \"wwhd\"\nport_dir = \"/p\"\nslot = 3",
             "[[game]]\npack = \"a\"\ncollector = \"longshot\"\nqr = true",
