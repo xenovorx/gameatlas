@@ -38,6 +38,13 @@ const map = L.map("map", {
   crs: L.CRS.Simple, minZoom: -6, maxZoom: 6, zoomSnap: 0.25, zoomDelta: 0.5,
   attributionControl: false, zoomControl: false,
 });
+/** Markers shrink as the map is zoomed out past its start view (to 40 %), so the picture still shows under them. */
+let startZoom = 0;
+function scaleMarkers() {
+  const s = Math.max(0.4, Math.min(1, Math.pow(0.7, startZoom - map.getZoom())));
+  map.getContainer().style.setProperty("--mk", s.toFixed(3));
+}
+map.on("zoom", scaleMarkers);
 // Map pictures go in their own pane under pins and paths; a layer's overlays stack on its picture in order.
 map.createPane("maps").style.zIndex = 350;
 // Pin button above the zoom buttons: tap it, then the map (long-press works too).
@@ -231,9 +238,12 @@ function render(force) {
     map.setMaxBounds(bounds.pad(0.5));
     if (sceneChanged || !ui.layerId || force) {
       map.fitBounds(bounds, { animate: false });
-      // Some packs' pictures have wide empty margins: start that many steps closer.
+      // Some packs' pictures have wide empty margins, or a whole world too small on a phone: start that many
+      // steps closer (following the player brings them into view).
       const extra = Number(ui.pack.manifest.fit_zoom_offset) || 0;
       if (extra) map.setZoom(map.getZoom() + extra, { animate: false });
+      startZoom = map.getZoom();
+      scaleMarkers();
     }
     ui.layerId = layer.id;
   }
@@ -350,6 +360,8 @@ function popupFor(m) {
 }
 
 const ICON_SIZE = { exit: 28, place: 32 };
+/** A coloured dot is smaller than a picture: a few hundred of them must not hide the map. */
+const DOT_SIZE = 26;
 let markerKey = "";
 function renderMarkers(sc, layer) {
   const ctx = contextOf(ui.frame);
@@ -361,7 +373,7 @@ function renderMarkers(sc, layer) {
   leafletMarkers.clear();
   for (const m of shown) {
     const done = isDone(m);
-    const size = ICON_SIZE[m.category] || 38;
+    const size = iconOf(m, done) ? ICON_SIZE[m.category] || 38 : Math.min(DOT_SIZE, ICON_SIZE[m.category] || DOT_SIZE);
     const el = iconEl(m, done, size);
     if (m.id === ui.selected) el.classList.add("sel");
     const icon = L.divIcon({ className: "", html: el.outerHTML, iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
@@ -887,7 +899,7 @@ function showWaypoint() {
   centreAboveSheet(wp.coords);
 }
 
-let lastPan = 0;
+let lastPan = -Infinity; // the first frame always pans, however soon after the page opened
 function renderPlayer(sc, layer) {
   const loc = ui.frame && ui.frame.location;
   // Draw the player only on the floor they are really on, even while another floor is picked by hand.
@@ -902,7 +914,10 @@ function renderPlayer(sc, layer) {
   const now = performance.now();
   if (ui.follow && now - lastPan > 250) {
     lastPan = now;
-    map.panTo(ll, { animate: true, duration: 0.25, noMoveStart: true });
+    // Keep the player in the part of the map the bottom list leaves visible.
+    const below = ui.sheetOpen ? $("sheet").offsetHeight : 0;
+    const target = below ? map.unproject(map.project(ll).add([0, below / 2])) : ll;
+    map.panTo(target, { animate: true, duration: 0.25, noMoveStart: true });
   }
 }
 

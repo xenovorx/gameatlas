@@ -305,7 +305,7 @@ pub fn build(o: &Options) -> Result<Summary> {
         }],
         markers: None,
         player_name: Some("the Knight".into()),
-        fit_zoom_offset: 0.0,
+        fit_zoom_offset: 2.0,
     };
     write_json(&o.out.join("manifest.json"), &manifest)?;
     write_json(&o.out.join("markers.json"), &markers)?;
