@@ -11,3 +11,7 @@ packs/stellar-blade/
 packs/wwhd/
 live.bin
 location_data.yaml
+packs/silksong/
+user[0-9].dat
+collectors/*/bin/
+collectors/*/obj/

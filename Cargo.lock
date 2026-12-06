@@ -588,6 +588,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gameatlas-pack-silksong"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "gameatlas-core",
+ "gameatlas-protocol",
+ "gameatlas-unity",
+ "png",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "gameatlas-pack-stellar-blade"
 version = "0.1.0"
 dependencies = [

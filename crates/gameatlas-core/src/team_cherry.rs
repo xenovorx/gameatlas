@@ -1,4 +1,4 @@
-//! Hollow Knight (and later Silksong): one collector for the BepInEx mod's live file and the save folder.
+//! Hollow Knight and Silksong: one collector for the BepInEx mod's live file and the save folder.
 //!
 //! - **Live** (`~/.local/share/gameatlas/telemetry/<game>.json`, written by the mod about 5 times a second):
 //!   `{"scene", "x", "y", "facing_right", "slot", "ts_ms"}`, optionally `"map_x"`, `"map_y"` worked out in the game.

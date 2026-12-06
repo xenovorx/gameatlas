@@ -222,6 +222,16 @@ fn type_trees_and_bundles() {
     assert!(a.resource("archive:/CAB-1/CAB-1.resS", 3, 2).is_err());
 }
 
+#[test]
+fn bundle_file_names_from_the_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.bundle");
+    std::fs::write(&path, build_bundle(&[("CAB-abc", &level()), ("CAB-abc.resS", &[0; 64])])).unwrap();
+    assert_eq!(gameatlas_unity::bundle::file_names(&path).unwrap(), ["CAB-abc", "CAB-abc.resS"]);
+    std::fs::write(&path, b"not a bundle").unwrap();
+    assert!(gameatlas_unity::bundle::file_names(&path).is_err());
+}
+
 /// The same bundle layout `gameatlas_unity::bundle` reads (LZ4 block table and one LZ4 block).
 fn build_bundle(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut stream = Vec::new();

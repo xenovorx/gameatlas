@@ -44,22 +44,84 @@ fn decompress(kind: u32, src: &[u8], size: usize) -> Result<Vec<u8>> {
     }
 }
 
+/// The header up to the block table: format, versions, flags, and where the table is.
+struct Header {
+    format: u32,
+    unity_version: String,
+    unity_revision: String,
+    info_packed: usize,
+    info_size: usize,
+    flags: u32,
+    /// The end of the header: the block table follows here unless it is at the end of the file.
+    after_header: usize,
+}
+
+fn header(data: &[u8]) -> Result<Header> {
+    let mut r = Reader::new(data, true);
+    let sig = r.cstr()?;
+    ensure!(sig == "UnityFS", "not a UnityFS bundle ({sig:?})");
+    let format = r.u32()?;
+    ensure!((6..=8).contains(&format), "unsupported UnityFS format {format}");
+    let unity_version = r.cstr()?;
+    let unity_revision = r.cstr()?;
+    let _size = r.i64()?;
+    let info_packed = r.u32()? as usize;
+    let info_size = r.u32()? as usize;
+    let flags = r.u32()?;
+    if format >= 7 {
+        r.align(16);
+    }
+    Ok(Header { format, unity_version, unity_revision, info_packed, info_size, flags, after_header: r.pos })
+}
+
+type Blocks = Vec<(usize, usize, u32)>;
+type Nodes = Vec<(usize, usize, String)>;
+
+fn block_table(info: &[u8]) -> Result<(Blocks, Nodes)> {
+    let mut t = Reader::new(info, true);
+    t.skip(16)?; // hash
+    let n = t.count(10)?;
+    let mut blocks = Vec::with_capacity(n);
+    for _ in 0..n {
+        blocks.push((t.u32()? as usize, t.u32()? as usize, t.u16()? as u32));
+    }
+    let n = t.count(21)?;
+    let mut nodes = Vec::with_capacity(n);
+    for _ in 0..n {
+        let offset = t.i64()? as usize;
+        let size = t.i64()? as usize;
+        let _flags = t.u32()?;
+        nodes.push((offset, size, t.cstr()?));
+    }
+    Ok((blocks, nodes))
+}
+
+/// The names of the files inside a bundle on disk (`CAB-<hash>`, `CAB-<hash>.resS`), reading only the header and
+/// the block table: cheap enough to index a whole Addressables folder, so a reference to another bundle
+/// (`archive:/CAB-<hash>/CAB-<hash>`) can be followed to its `.bundle` file.
+pub fn file_names(path: &std::path::Path) -> Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let len = f.metadata()?.len();
+    let mut head = vec![0; len.min(1024) as usize];
+    f.read_exact(&mut head)?;
+    let h = header(&head).with_context(|| path.display().to_string())?;
+    let start = if h.flags & FLAG_INFO_AT_END != 0 {
+        len.checked_sub(h.info_packed as u64).context("block table larger than the file")?
+    } else {
+        h.after_header as u64
+    };
+    f.seek(SeekFrom::Start(start))?;
+    let mut packed = vec![0; h.info_packed];
+    f.read_exact(&mut packed).with_context(|| format!("{}: block table", path.display()))?;
+    let info = decompress(h.flags & FLAG_COMPRESSION, &packed, h.info_size).context("bundle block table")?;
+    Ok(block_table(&info)?.1.into_iter().map(|n| n.2).collect())
+}
+
 impl Bundle {
     pub fn parse(data: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(data, true);
-        let sig = r.cstr()?;
-        ensure!(sig == "UnityFS", "not a UnityFS bundle ({sig:?})");
-        let format = r.u32()?;
-        ensure!((6..=8).contains(&format), "unsupported UnityFS format {format}");
-        let unity_version = r.cstr()?;
-        let unity_revision = r.cstr()?;
-        let _size = r.i64()?;
-        let info_packed = r.u32()? as usize;
-        let info_size = r.u32()? as usize;
-        let flags = r.u32()?;
-        if format >= 7 {
-            r.align(16);
-        }
+        let Header { format, unity_version, unity_revision, info_packed, info_size, flags, after_header } = header(data)?;
+        let mut r = Reader::at(data, after_header, true);
         let packed = if flags & FLAG_INFO_AT_END != 0 {
             let start = data.len().checked_sub(info_packed).context("block table larger than the file")?;
             &data[start..]
@@ -70,22 +132,7 @@ impl Bundle {
         if flags & FLAG_INFO_PADDING != 0 {
             r.align(16);
         }
-
-        let mut t = Reader::new(&info, true);
-        t.skip(16)?; // hash
-        let n = t.count(10)?;
-        let mut blocks = Vec::with_capacity(n);
-        for _ in 0..n {
-            blocks.push((t.u32()? as usize, t.u32()? as usize, t.u16()? as u32));
-        }
-        let n = t.count(21)?;
-        let mut nodes = Vec::with_capacity(n);
-        for _ in 0..n {
-            let offset = t.i64()? as usize;
-            let size = t.i64()? as usize;
-            let _flags = t.u32()?;
-            nodes.push((offset, size, t.cstr()?));
-        }
+        let (blocks, nodes) = block_table(&info)?;
 
         let total: usize = blocks.iter().map(|b| b.0).sum();
         let mut stream = Vec::with_capacity(total);

@@ -27,9 +27,15 @@
 //! telemetry_file = "~/.local/share/gameatlas/telemetry/hollow-knight.json"   # written by the BepInEx mod
 //! save_dir = "~/.../LocalLow/Team Cherry/Hollow Knight"                      # the userN.dat folder
 //! # slot = 4                                                                 # else the game's, else the newest
+//!
+//! [[game]]
+//! pack = "silksong"
+//! collector = "silksong"
+//! telemetry_file = "~/.local/share/gameatlas/telemetry/silksong.json"   # written by the BepInEx mod
+//! save_dir = "~/.config/unity3d/Team Cherry/Hollow Knight Silksong/<Steam ID>"
 //! ```
 //!
-//! `collector` is one of `longshot`, `stellar-blade`, `wwhd`, `hollow-knight`, `telemetry-file`, `mock` or `none` (just
+//! `collector` is one of `longshot`, `stellar-blade`, `wwhd`, `hollow-knight`, `silksong`, `telemetry-file`, `mock` or `none` (just
 //! the map). Every
 //! collector runs all the time: one whose game is closed just waits. Paths may start with `~/`.
 
@@ -93,7 +99,8 @@ impl TryFrom<RawGame> for GameConfig {
                 save_dir: need(r.save_dir.clone(), "save_dir")?,
                 slot: r.slot,
             },
-            "hollow-knight" => CollectorConfig::TeamCherry {
+            "hollow-knight" | "silksong" => CollectorConfig::TeamCherry {
+                game: if kind == "silksong" { "silksong" } else { "hollow-knight" },
                 telemetry_file: need(r.telemetry_file.clone(), "telemetry_file")?,
                 save_dir: need(r.save_dir.clone(), "save_dir")?,
                 slot: r.slot,
@@ -108,7 +115,7 @@ impl TryFrom<RawGame> for GameConfig {
             }
             other => {
                 return Err(format!(
-                    "game `{}`: unknown collector `{other}` (longshot, stellar-blade, wwhd, hollow-knight, telemetry-file, mock, none)",
+                    "game `{}`: unknown collector `{other}` (longshot, stellar-blade, wwhd, hollow-knight, silksong, telemetry-file, mock, none)",
                     r.pack
                 ));
             }
@@ -163,9 +170,9 @@ pub enum CollectorConfig {
     /// The Wind Waker HD recomp: the Phone Map QR mod's `live.bin` and the save (`cking.sav`); `qr` also writes
     /// the in-game QR for this server's address.
     Wwhd { live: PathBuf, save: PathBuf, slot: Option<u8>, qr: bool },
-    /// Hollow Knight: the BepInEx mod's telemetry file and the save folder (`userN.dat`); the pack's
-    /// `save_rules.toml` and `rooms.json` say how to read them.
-    TeamCherry { telemetry_file: PathBuf, save_dir: PathBuf, slot: Option<u8> },
+    /// Hollow Knight or Silksong (`game`): the BepInEx mod's telemetry file and the save folder (`userN.dat`);
+    /// the pack's `save_rules.toml` and `rooms.json` say how to read them.
+    TeamCherry { game: &'static str, telemetry_file: PathBuf, save_dir: PathBuf, slot: Option<u8> },
 }
 
 impl CollectorConfig {
@@ -177,7 +184,7 @@ impl CollectorConfig {
             Self::Longshot { .. } => "longshot",
             Self::StellarBlade { .. } => "stellar-blade",
             Self::Wwhd { .. } => "wwhd",
-            Self::TeamCherry { .. } => "hollow-knight",
+            Self::TeamCherry { game, .. } => game,
         }
     }
 }
@@ -236,7 +243,7 @@ impl Config {
             if let CollectorConfig::TeamCherry { slot: Some(s), .. } = g.collector
                 && !(1..=4).contains(&s)
             {
-                bail!("game `{}`: the Hollow Knight slot must be 1-4", g.pack);
+                bail!("game `{}`: the save slot must be 1-4", g.pack);
             }
             if let CollectorConfig::Wwhd { slot: Some(s), .. } = g.collector
                 && s > 2
@@ -337,21 +344,29 @@ mod tests {
             telemetry_file = "/t/hollow-knight.json"
             save_dir = "/LocalLow/Team Cherry/Hollow Knight"
             slot = 4
+
+            [[game]]
+            pack = "silksong"
+            collector = "silksong"
+            telemetry_file = "~/t/silksong.json"
+            save_dir = "/unity3d/Team Cherry/Hollow Knight Silksong/1"
             "#,
         )
         .unwrap();
         assert_eq!((c.port, c.bind.unwrap().to_string().as_str()), (Some(8800), "127.0.0.1"));
         assert!(!c.packs_dir.unwrap().starts_with("~"));
         let kinds: Vec<_> = c.games.iter().map(|g| g.collector.name()).collect();
-        assert_eq!(kinds, ["longshot", "stellar-blade", "mock", "telemetry-file", "none", "wwhd", "wwhd", "hollow-knight"]);
+        assert_eq!(kinds, ["longshot", "stellar-blade", "mock", "telemetry-file", "none", "wwhd", "wwhd", "hollow-knight", "silksong"]);
         assert_eq!(
             c.games[7].collector,
             CollectorConfig::TeamCherry {
+                game: "hollow-knight",
                 telemetry_file: "/t/hollow-knight.json".into(),
                 save_dir: "/LocalLow/Team Cherry/Hollow Knight".into(),
                 slot: Some(4)
             }
         );
+        assert!(matches!(&c.games[8].collector, CollectorConfig::TeamCherry { game: "silksong", telemetry_file, slot: None, .. } if !telemetry_file.starts_with("~")));
         assert_eq!(c.games[0].collector, CollectorConfig::Longshot { socket: Some("/games/Longshot/game".into()) });
         assert!(matches!(c.games[1].collector, CollectorConfig::StellarBlade { slot: Some(3), .. }));
         assert_eq!(c.games[3].pack_path.as_deref(), Some(Path::new("/somewhere/other")));
@@ -377,6 +392,8 @@ mod tests {
             "[[game]]\npack = \"h\"\ncollector = \"hollow-knight\"\ntelemetry_file = \"/t\"", // no save_dir
             "[[game]]\npack = \"h\"\ncollector = \"hollow-knight\"\ntelemetry_file = \"/t\"\nsave_dir = \"/s\"\nslot = 5",
             "[[game]]\npack = \"h\"\ncollector = \"hollow-knight\"\ntelemetry_file = \"/t\"\nsave_dir = \"/s\"\nqr = true",
+            "[[game]]\npack = \"s\"\ncollector = \"silksong\"\ntelemetry_file = \"/t\"", // no save_dir
+            "[[game]]\npack = \"s\"\ncollector = \"silksong\"\ntelemetry_file = \"/t\"\nsave_dir = \"/s\"\nslot = 0",
             "[[game]]\npack = \"w\"\ncollector = \"wwhd\"\nport_dir = \"/p\"\nlive = \"/l\"", // both kinds
             "[[game]]\npack = \"w\"\ncollector = \"wwhd\"\nport_dir = \"/p\"\nslot = 3",
             "[[game]]\npack = \"a\"\ncollector = \"longshot\"\nqr = true",

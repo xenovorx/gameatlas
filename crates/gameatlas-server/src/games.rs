@@ -214,9 +214,9 @@ fn spawn_game_collector(c: &CollectorConfig, pack: Option<&Pack>, hub: &Hub, url
             };
             spawn_collector(StellarBladeCollector::new(telemetry_file, save_dir, *slot).with_rules(rules), hub.clone());
         }
-        CollectorConfig::TeamCherry { telemetry_file, save_dir, slot } => {
+        CollectorConfig::TeamCherry { game, telemetry_file, save_dir, slot } => {
             let Some(p) = pack else {
-                anyhow::bail!("{id}: no pack: build one with gameatlas-pack-hollow-knight (the collector needs its save_rules.toml and rooms.json)")
+                anyhow::bail!("{id}: no pack: build one with gameatlas-pack-{game} (the collector needs its save_rules.toml and rooms.json)")
             };
             let rules = TeamCherryRules::load(&p.dir)?.with_context(|| format!("{id}: the pack has no save_rules.toml"))?;
             let rooms = team_cherry::Rooms::load(&p.dir)?.unwrap_or_else(|| {

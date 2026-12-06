@@ -158,6 +158,33 @@ relics, keys, chests, Whispering Roots, cocoons and the map's own bench/stag/tra
 compass formula and ticked from the save. While the game is closed the Knight is shown at the bench the save respawns
 at. The pack holds game data: don't share it.
 
+## Hollow Knight: Silksong
+
+The same way: a BepInEx 5 plugin (`collectors/silksong-bepinex/`, native Linux: launch option
+`./run_bepinex.sh %command%`) for the live position, the save (`userN.dat`, same format as Hollow Knight's) for what
+is done.
+
+```toml
+[[game]]
+pack = "silksong"
+collector = "silksong"
+telemetry_file = "~/.local/share/gameatlas/telemetry/silksong.json"
+save_dir = "~/.config/unity3d/Team Cherry/Hollow Knight Silksong/<Steam ID>"
+```
+
+Build the pack from your own copy of the game (only read; about 10 s, it reads all 590 scene bundles):
+
+```sh
+gameatlas-pack-silksong build --game "<Steam>/steamapps/common/Hollow Knight Silksong" \
+  --out ~/.local/share/gameatlas/packs/silksong
+```
+
+One map, Pharloom, composed from the in-game map's room pictures, with the mask shards, spool fragments, memory
+lockets, tools, relics, mementos, craftmetal, keys, maps, quest items, shell shard pouches and rosaries found in the
+scenes, the 29 fleas from the map's own flea tracker, and its bench, bellway, ventrica and shop pins. Ticks come from
+the save's scene flags and player bools (fleas, maps, mementos). While the game is closed Hornet is shown at the bench
+the save respawns at. The pack holds game data: don't share it.
+
 ## Pins and waypoint
 
 Long-press the map (right-click on a computer), or tap 📍 and then the map, to drop a pin: pick a symbol, add a label,
@@ -173,15 +200,16 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 | Path | What |
 |---|---|
 | `crates/gameatlas-protocol` | JSON contracts: `TelemetryFrame`, `WaypointState`, `PackManifest`, `LayerDef`, `MarkerDef` |
-| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file, Longshot, Stellar Blade, Wind Waker HD, Hollow Knight), pack loader, waypoint store, Team Cherry save decoder (Hollow Knight, Silksong) |
+| `crates/gameatlas-core` | State hub (`tokio::sync::watch`), collectors (mock, telemetry file, Longshot, Stellar Blade, Wind Waker HD, Hollow Knight and Silksong), pack loader, waypoint store, Team Cherry save decoder (Hollow Knight, Silksong) |
 | `crates/gameatlas-server` | `axum` HTTP + WebSocket server and the `gameatlas` binary; embeds `web/` |
 | `web/` | Plain HTML/CSS/JS + Leaflet 1.9.4 (`CRS.Simple`), no build step |
 | `crates/gameatlas-pack-oot-longshot` | Builds the Longshot pack from the player's romfs (zstd + dictionaries, SARC, BYML, Switch 2 BNTX/ASTC) |
 | `crates/gameatlas-pack-stellar-blade` | Builds the Stellar Blade pack (IoStore + Oodle, zen packages, `.usmap` properties, `.pak`/`.locres` texts) |
 | `crates/gameatlas-pack-wwhd` | Builds the Wind Waker HD pack (Yaz0, SARC, BFRES external files, stage/room actor lists) |
 | `crates/gameatlas-pack-hollow-knight` | Builds the Hollow Knight pack (in-game map rooms and pins, scene objects, PlayMaker FSM variables) |
+| `crates/gameatlas-pack-silksong` | Builds the Silksong pack (Addressables bundles: in-game map rooms and pins, scene pickups and the items they give) |
 | `crates/gameatlas-unity` | Reads Unity player files for pack builders (SerializedFile, UnityFS bundles, type trees, transforms, sprites, textures) |
-| `collectors/` | Game-side mods: Stellar Blade (UE4SS Lua), Wind Waker HD (*Phone Map QR*, C guest mod), Hollow Knight (BepInEx 5 plugin) |
+| `collectors/` | Game-side mods: Stellar Blade (UE4SS Lua), Wind Waker HD (*Phone Map QR*, C guest mod), Hollow Knight and Silksong (BepInEx 5 plugins) |
 | `packs/demo` | A small pack drawn for this repo (no game assets) |
 
 ## API
