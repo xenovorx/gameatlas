@@ -56,7 +56,10 @@ listed without live data.
 
 ## Longshot (Ocarina of Time recompilation)
 
-1. Turn on Longshot's control bridge: add the line `HOS_CONTROL=longshot.sock` to `longshot_env.txt` in the game folder.
+1. Turn on Longshot's control bridge: start the game with `HOS_CONTROL` set to the socket's path. Longshot 4: in Steam's
+   launch options, `HOS_CONTROL=/path/to/Longshot/game/longshot.sock %command%` (before any arguments Longshot needs).
+   Longshot 3: the line `HOS_CONTROL=longshot.sock` (a name, not a path) in `longshot_env.txt` in the game folder.
+   GameAtlas speaks both versions' bridge (Longshot 4 calls the game stream `game`, Longshot 3 `oot`).
 2. Build the map pack from your own copy of the game (maps, markers and icons are read from its `romfs`; nothing
    from the game is in this repo):
    ```sh
@@ -68,7 +71,7 @@ listed without live data.
 The phone shows Link live with the right area, floor and age, every chest, Gold Skulltula, heart piece, exit and shop,
 a list per area and an overview of all areas. Chests, Gold Skulltulas and heart pieces tick off by themselves: the
 current area's chests and most heart pieces at once, everything (all areas) at each save or autosave, read from the
-newest `progress.sav`, also while the game is closed. With `HOS_CONTROL_MEM=ro` in `longshot_env.txt` (optional; it lets
+newest `progress.sav`, also while the game is closed. With `HOS_CONTROL_MEM=ro` set the same way (optional; it lets
 local programs of your user read the game's memory) Skulltulas and the other heart pieces tick before the save too.
 You can still tick by hand (saved on the server, so every phone and PC sees the same ticks). Longshot rotates its
 autosaves through all six slots of one playthrough, so its pins and hand ticks are kept per game, not per slot.

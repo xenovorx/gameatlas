@@ -1,9 +1,15 @@
 //! Live collector for Longshot (the Ocarina of Time recompilation) over its control bridge
 //! (`HOS_CONTROL`: newline-delimited JSON on a same-user Unix socket, or a named pipe on Windows).
 //!
-//! The bridge is opt-in: one line `HOS_CONTROL=longshot.sock` in the game folder's `longshot_env.txt` opens
-//! `<game folder>/longshot.sock` (Windows: `\\.\pipe\longshot.sock`). The collector reconnects while the game starts,
+//! The bridge is opt-in: the `HOS_CONTROL` environment variable names its socket (Longshot 4: set when the game is
+//! started, e.g. `HOS_CONTROL=/path/to/game/longshot.sock %command%` in Steam's launch options; Longshot 3: the line
+//! `HOS_CONTROL=longshot.sock` in the game folder's `longshot_env.txt` opens `<game folder>/longshot.sock`; Windows:
+//! `\\.\pipe\longshot.sock`). The collector reconnects while the game starts,
 //! stops and restarts, and never sends anything but `saves`, `subscribe` and (for instant 64-bit flags) `mem_read`.
+//!
+//! Longshot 4 renamed the game-state stream `oot` → `game` (same `game` object in each event). A bridge refuses a
+//! subscription naming a stream it doesn't know, listing the ones it has, so the collector asks for `game` and
+//! switches to `oot` when an older bridge says so ([`GameStream`]).
 //!
 //! Collectibles come from three places ([`crate::longshot_save`] has the formats):
 //! - `subscribe`: the scene's 32-bit flags, live.
@@ -103,6 +109,39 @@ pub fn socket_path(arg: Option<&Path>) -> PathBuf {
     }
 }
 
+/// The bridge's name for the game-state stream: `game` since Longshot 4, `oot` before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GameStream {
+    #[default]
+    Game,
+    Oot,
+}
+
+impl GameStream {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Game => "game",
+            Self::Oot => "oot",
+        }
+    }
+
+    /// The stream a bridge offers when it refuses a subscription for its events
+    /// (`{"ok":false,"error":"bad_request","message":"events: present, state, log, map, oot"}`).
+    /// None for any other reply, or a list with neither name.
+    pub fn from_refusal(reply: &Value) -> Option<Self> {
+        if reply["ok"].as_bool() != Some(false) || reply["error"].as_str() != Some("bad_request") {
+            return None;
+        }
+        let list = reply["message"].as_str()?.strip_prefix("events:")?;
+        let mut names = list.split(|c: char| c == ',' || c == '(' || c == ')' || c.is_whitespace());
+        names.find_map(|n| match n {
+            "game" => Some(Self::Game),
+            "oot" => Some(Self::Oot),
+            _ => None,
+        })
+    }
+}
+
 /// Turns bridge events into frames. Kept free of I/O so it can be tested with recorded events.
 #[derive(Debug, Default)]
 pub struct Translator {
@@ -120,6 +159,8 @@ pub struct Translator {
     /// Map name from the last `map` event or sample.
     pub map: Option<String>,
     pub state: Option<String>,
+    /// The stream to subscribe to; kept across connections, so an older Longshot is refused once per server start.
+    pub stream: GameStream,
 }
 
 impl Translator {
@@ -194,7 +235,7 @@ impl Translator {
         new
     }
 
-    /// One `oot` event's `game` object to a frame (None while the map is unknown).
+    /// One game-state event's `game` object to a frame (None while the map is unknown).
     pub fn frame(&mut self, game: &Value) -> Option<TelemetryFrame> {
         if let Some(m) = game["map"].as_str() {
             self.map = Some(m.to_string());
@@ -296,7 +337,7 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-/// Connects to Longshot's control bridge and publishes a frame for every `oot` sample.
+/// Connects to Longshot's control bridge and publishes a frame for every game-state sample.
 pub struct LongshotCollector {
     pub socket: PathBuf,
     pub rules: LongshotRules,
@@ -364,7 +405,7 @@ async fn connect(path: &Path) -> std::io::Result<tokio::net::windows::named_pipe
 /// The subscribe request for the current map.
 fn subscribe_line(id: u64, tr: &Translator, every: u32) -> String {
     let req = json!({
-        "id": id, "cmd": "subscribe", "events": ["map", "oot", "state"], "every": every,
+        "id": id, "cmd": "subscribe", "events": ["map", tr.stream.name(), "state"], "every": every,
         "changes": true, "flags": tr.flags_for(tr.map.as_deref()),
     });
     format!("{req}\n")
@@ -503,7 +544,8 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: S, tr: &mut Tran
         let mut resubscribe = false;
         let mut force = false;
         match msg["event"].as_str() {
-            Some("oot") => {
+            // Either name: a bridge only sends the one it was asked for.
+            Some("game" | "oot") => {
                 let game = &msg["game"];
                 let before = tr.map.clone();
                 if let Some(f) = tr.frame(game) {
@@ -551,6 +593,11 @@ pub async fn session<S: AsyncRead + AsyncWrite + Unpin>(stream: S, tr: &mut Tran
                     }
                     tr.on_saves(&msg);
                     check_save(tr, hub);
+                } else if let Some(stream) = GameStream::from_refusal(&msg).filter(|s| *s != tr.stream) {
+                    // Another Longshot version: subscribe again under the name it uses.
+                    tracing::info!("longshot: the bridge calls the game stream `{}`", stream.name());
+                    tr.stream = stream;
+                    force = true;
                 } else if msg["ok"].as_bool() == Some(false) {
                     tracing::debug!("longshot: {} {}", msg["error"], msg["message"]);
                 }
@@ -697,9 +744,10 @@ mod tests {
         assert_eq!(saves["cmd"], "saves");
         let sub: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(sub["cmd"], "subscribe");
+        assert_eq!(sub["events"], json!(["map", "game", "state"]));
         assert_eq!(sub["flags"], json!(["DungeonRoom"]));
         swr.write_all(b"{\"id\":1,\"ok\":true,\"frame\":1,\"slots\":[{\"slot\":\"02\",\"newest\":true}]}\n").await.unwrap();
-        swr.write_all(format!("{}\n", json!({"event":"oot","sub":2,"frame":2,"game":sample()})).as_bytes()).await.unwrap();
+        swr.write_all(format!("{}\n", json!({"event":"game","sub":2,"frame":2,"game":sample()})).as_bytes()).await.unwrap();
         // Entering Hyrule Field asks for its heart-piece flag.
         let resub: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(resub["flags"], json!(["DungeonRoom", "HyruleField_Enemy_Scrub_Business_HeartPiece_01"]));
@@ -710,7 +758,7 @@ mod tests {
         // Same scene, but the bridge dropped changes: subscribe again with the same flags.
         let mut g = sample();
         g["more"] = json!(11);
-        swr.write_all(format!("{}\n", json!({"event":"oot","sub":3,"frame":3,"game":g})).as_bytes()).await.unwrap();
+        swr.write_all(format!("{}\n", json!({"event":"game","sub":3,"frame":3,"game":g})).as_bytes()).await.unwrap();
         let again: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(again["cmd"], "subscribe");
         assert_eq!(again["flags"], resub["flags"]);
@@ -718,6 +766,54 @@ mod tests {
         drop(swr);
         drop(lines);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// Longshot 3's bridge has no `game` stream: it refuses the first subscription and the collector asks for `oot`,
+    /// on this connection and the next.
+    #[tokio::test]
+    async fn older_bridge_gets_oot() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let hub = Hub::new(WaypointState::default());
+        let mut rx = hub.subscribe_frames();
+        let hub2 = hub.clone();
+        let task = tokio::spawn(async move {
+            let mut tr = Translator::new(rules(), North::NegZ);
+            let _ = session(client, &mut tr, &hub2, 12).await;
+            tr.stream
+        });
+        let (srd, mut swr) = tokio::io::split(server);
+        let mut lines = BufReader::new(srd).lines();
+        let mut next = async || -> Value { serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap() };
+        assert_eq!(next().await["cmd"], "saves");
+        let sub = next().await;
+        assert_eq!(sub["events"], json!(["map", "game", "state"]));
+        let refusal = json!({"id": sub["id"], "ok": false, "frame": 1, "error": "bad_request",
+                             "message": "events: present, state, log, map, oot"});
+        swr.write_all(format!("{refusal}\n").as_bytes()).await.unwrap();
+        let sub = next().await;
+        assert_eq!((&sub["cmd"], &sub["events"]), (&json!("subscribe"), &json!(["map", "oot", "state"])));
+        assert_eq!(sub["flags"], json!(["DungeonRoom"]));
+        swr.write_all(format!("{}\n", json!({"event":"oot","sub":3,"frame":3,"game":sample()})).as_bytes()).await.unwrap();
+        rx.changed().await.unwrap();
+        assert_eq!(rx.borrow_and_update().clone().unwrap().location.unwrap().scene_id, "HyruleField");
+        drop(swr);
+        drop(lines);
+        let stream = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert_eq!(stream, GameStream::Oot);
+    }
+
+    #[test]
+    fn refusal_names_the_stream() {
+        let refusal = |m: &str| json!({"id": 2, "ok": false, "error": "bad_request", "message": m});
+        assert_eq!(GameStream::from_refusal(&refusal("events: present, state, log, map, oot")), Some(GameStream::Oot));
+        assert_eq!(GameStream::from_refusal(&refusal("events: present, state, log, map, game")), Some(GameStream::Game));
+        assert_eq!(GameStream::from_refusal(&refusal("events: a list (present, state, log, map, oot)")), Some(GameStream::Oot));
+        // Other refusals, and other replies, name no stream.
+        assert_eq!(GameStream::from_refusal(&refusal("flags and changes need events:[\"oot\"]")), None);
+        assert_eq!(GameStream::from_refusal(&refusal("events: present, state, log, map")), None);
+        let busy = json!({"ok": false, "error": "busy", "message": "events: oot"});
+        assert_eq!(GameStream::from_refusal(&busy), None);
+        assert_eq!(GameStream::from_refusal(&json!({"ok": true, "events": ["map", "oot"]})), None);
     }
 
     fn collectible_rules() -> LongshotRules {
