@@ -38,7 +38,7 @@ pub fn decode_text(raw: &[u8]) -> Result<String> {
     ensure!(!cipher.is_empty() && cipher.len().is_multiple_of(16), "ciphertext length {} is not whole AES blocks", cipher.len());
     let aes = Aes256::new(GenericArray::from_slice(KEY));
     let mut plain = cipher;
-    for block in plain.chunks_exact_mut(16) {
+    for block in plain.as_chunks_mut::<16>().0 {
         aes.decrypt_block(GenericArray::from_mut_slice(block));
     }
     let pad = *plain.last().unwrap_or(&0) as usize;
@@ -67,7 +67,7 @@ pub fn encode_text(json: &str) -> Vec<u8> {
     let pad = 16 - plain.len() % 16;
     plain.extend(std::iter::repeat_n(pad as u8, pad));
     let aes = Aes256::new(GenericArray::from_slice(KEY));
-    for block in plain.chunks_exact_mut(16) {
+    for block in plain.as_chunks_mut::<16>().0 {
         aes.encrypt_block(GenericArray::from_mut_slice(block));
     }
     let text = STANDARD.encode(&plain);

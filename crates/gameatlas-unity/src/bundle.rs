@@ -88,8 +88,8 @@ fn block_table(info: &[u8]) -> Result<(Blocks, Nodes)> {
     let n = t.count(21)?;
     let mut nodes = Vec::with_capacity(n);
     for _ in 0..n {
-        let offset = t.i64()? as usize;
-        let size = t.i64()? as usize;
+        let offset = usize::try_from(t.i64()?).context("negative bundle node offset")?;
+        let size = usize::try_from(t.i64()?).context("negative bundle node size")?;
         let _flags = t.u32()?;
         nodes.push((offset, size, t.cstr()?));
     }
@@ -134,7 +134,10 @@ impl Bundle {
         }
         let (blocks, nodes) = block_table(&info)?;
 
-        let total: usize = blocks.iter().map(|b| b.0).sum();
+        let total: usize = blocks
+            .iter()
+            .try_fold(0usize, |acc, b| acc.checked_add(b.0))
+            .context("bundle block size overflow")?;
         let mut stream = Vec::with_capacity(total);
         for (i, &(size, packed_size, bflags)) in blocks.iter().enumerate() {
             let src = r.take(packed_size).with_context(|| format!("block {i}"))?;
@@ -143,7 +146,8 @@ impl Bundle {
         let files = nodes
             .into_iter()
             .map(|(offset, size, path)| {
-                let data = stream.get(offset..offset + size).with_context(|| format!("{path} runs past the data"))?.to_vec();
+                let end = offset.checked_add(size).with_context(|| format!("{path}: offset overflow"))?;
+                let data = stream.get(offset..end).with_context(|| format!("{path} runs past the data"))?.to_vec();
                 Ok(BundleFile { path, data })
             })
             .collect::<Result<Vec<_>>>()?;

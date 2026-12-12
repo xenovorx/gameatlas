@@ -17,11 +17,10 @@ const PAIRS_AT: usize = 0x28;
 pub fn murmur3(name: &str) -> u32 {
     let mix = |k: u32| k.wrapping_mul(0xcc9e_2d51).rotate_left(15).wrapping_mul(0x1b87_3593);
     let data = name.as_bytes();
-    let chunks = data.chunks_exact(4);
-    let tail = chunks.remainder();
+    let (chunks, tail) = data.as_chunks::<4>();
     let mut h = 0u32;
     for c in chunks {
-        h ^= mix(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        h ^= mix(u32::from_le_bytes(*c));
         h = h.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
     }
     if !tail.is_empty() {
@@ -181,7 +180,7 @@ pub mod mem {
     pub fn true_keys(entries: &[u8], wanted: &BTreeSet<u64>) -> Option<Vec<u64>> {
         let mut found = HashSet::new();
         let mut set = Vec::new();
-        for e in entries.chunks_exact(ENTRY) {
+        for e in entries.as_chunks::<ENTRY>().0 {
             let key = u64::from_le_bytes(e[..8].try_into().ok()?);
             if wanted.contains(&key) && found.insert(key) && e[12] != 0 {
                 set.push(key);

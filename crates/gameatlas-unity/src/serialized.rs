@@ -109,7 +109,10 @@ impl SerializedFile {
 
     /// The object's raw bytes.
     pub fn raw(&self, o: &ObjectInfo) -> Result<&[u8]> {
-        self.data.get(o.offset..o.offset + o.size).context("object runs past the end of the file")
+        o.offset
+            .checked_add(o.size)
+            .and_then(|end| self.data.get(o.offset..end))
+            .context("object runs past the end of the file")
     }
 
     /// The type tree used for an object: the file's own, else the built-in layout.
@@ -159,8 +162,9 @@ fn parse_meta(data: &[u8]) -> Result<Meta> {
         data_offset = h.u64()?;
         h.skip(8)?;
     }
-    ensure!(file_size as usize <= data.len(), "file is cut short ({} of {file_size} bytes)", data.len());
-    let data_offset = data_offset as usize;
+    let file_size = usize::try_from(file_size).context("file size overflow")?;
+    ensure!(file_size <= data.len(), "file is cut short ({} of {file_size} bytes)", data.len());
+    let data_offset = usize::try_from(data_offset).context("data offset overflow")?;
 
     let mut r = Reader::at(data, h.pos, big_endian);
     let unity_version = r.cstr()?;
@@ -178,14 +182,20 @@ fn parse_meta(data: &[u8]) -> Result<Meta> {
     for _ in 0..n {
         r.align(4);
         let path_id = r.i64()?;
-        let start = if version >= 22 { r.i64()? as u64 } else { r.u32()? as u64 };
+        let start = if version >= 22 {
+            u64::try_from(r.i64()?).context("negative object offset")?
+        } else {
+            u64::from(r.u32()?)
+        };
         let size = r.u32()? as usize;
         let type_index = r.i32()?;
         let Some(t) = usize::try_from(type_index).ok().filter(|&t| t < types.len()) else {
             bail!("object {path_id}: type index {type_index} out of range");
         };
-        let offset = data_offset + start as usize;
-        ensure!(offset + size <= data.len(), "object {path_id} runs past the end of the file");
+        let start_usize = usize::try_from(start).context("object offset overflow")?;
+        let offset = data_offset.checked_add(start_usize).context("object offset overflow")?;
+        let end = offset.checked_add(size).context("object size overflow")?;
+        ensure!(end <= data.len(), "object {path_id} runs past the end of the file");
         objects.push(ObjectInfo { path_id, offset, size, type_index: t, class_id: types[t].class_id });
     }
 
@@ -228,7 +238,8 @@ fn read_type(r: &mut Reader, version: u32, type_trees: bool, is_ref: bool) -> Re
                 let _asm = r.cstr()?;
             } else {
                 let n = r.count(4)?;
-                r.skip(n * 4)?;
+                let skip_bytes = n.checked_mul(4).context("type dependency count overflow")?;
+                r.skip(skip_bytes)?;
             }
         }
     }

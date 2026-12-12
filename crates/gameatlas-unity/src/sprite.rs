@@ -5,6 +5,7 @@ use crate::serialized::class;
 use crate::texture::Image;
 use crate::value::Value;
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct SpriteInfo {
@@ -107,30 +108,7 @@ impl Assets {
         let info = self.sprite(s)?;
         let tex = info.texture.with_context(|| format!("sprite {}: texture not loaded", info.name))?;
         let img = self.texture(tex)?;
-        let [x, y, w, h] = info.texture_rect.map(|f| f.round().max(0.0) as u32);
-        let top = img.height.saturating_sub(y + h);
-        let mut out = img.crop(x, top, w, h);
-        if info.packed() {
-            match info.packing_rotation() {
-                1 => out.flip_horizontal(),
-                2 => out.flip_vertical(),
-                3 => {
-                    out.flip_horizontal();
-                    out.flip_vertical();
-                }
-                4 => out = out.rotate_cw(),
-                _ => {}
-            }
-        }
-        let (fw, fh) = (info.rect[2].round().max(1.0) as u32, info.rect[3].round().max(1.0) as u32);
-        if (out.width, out.height) == (fw, fh) {
-            return Ok(out);
-        }
-        let mut full = Image::new(fw, fh);
-        let ox = info.texture_rect_offset[0].round().max(0.0) as u32;
-        let oy = fh.saturating_sub(info.texture_rect_offset[1].round().max(0.0) as u32 + out.height);
-        full.blit(&out, ox, oy);
-        Ok(full)
+        Ok(extract_sprite(&info, &img))
     }
 
     /// The sprite a GameObject's SpriteRenderer shows.
@@ -138,5 +116,54 @@ impl Assets {
         let Some(r) = self.component(go, &[class::SPRITE_RENDERER])? else { return Ok(None) };
         let v = self.read(r)?;
         Ok(self.resolve(r.file, v.pptr_of("m_Sprite")?))
+    }
+}
+
+fn extract_sprite(info: &SpriteInfo, page: &Image) -> Image {
+    let [x, y, w, h] = info.texture_rect.map(|f| f.round().max(0.0) as u32);
+    let top = page.height.saturating_sub(y + h);
+    let mut out = page.crop(x, top, w, h);
+    if info.packed() {
+        match info.packing_rotation() {
+            1 => out.flip_horizontal(),
+            2 => out.flip_vertical(),
+            3 => {
+                out.flip_horizontal();
+                out.flip_vertical();
+            }
+            4 => out = out.rotate_cw(),
+            _ => {}
+        }
+    }
+    let (fw, fh) = (info.rect[2].round().max(1.0) as u32, info.rect[3].round().max(1.0) as u32);
+    if (out.width, out.height) == (fw, fh) {
+        return out;
+    }
+    let mut full = Image::new(fw, fh);
+    let ox = info.texture_rect_offset[0].round().max(0.0) as u32;
+    let oy = fh.saturating_sub(info.texture_rect_offset[1].round().max(0.0) as u32 + out.height);
+    full.blit(&out, ox, oy);
+    full
+}
+
+/// A sprite's full-size picture, decoding each atlas page once.
+pub struct SpriteCache<'a> {
+    a: &'a Assets,
+    pages: HashMap<ObjRef, Image>,
+}
+
+impl<'a> SpriteCache<'a> {
+    pub fn new(a: &'a Assets) -> Self {
+        Self { a, pages: HashMap::new() }
+    }
+
+    pub fn image(&mut self, s: ObjRef) -> Result<Image> {
+        let info = self.a.sprite(s)?;
+        let tex = info.texture.with_context(|| format!("sprite {}: texture not loaded", info.name))?;
+        if !self.pages.contains_key(&tex) {
+            let img = self.a.texture(tex)?;
+            self.pages.insert(tex, img);
+        }
+        Ok(extract_sprite(&info, &self.pages[&tex]))
     }
 }

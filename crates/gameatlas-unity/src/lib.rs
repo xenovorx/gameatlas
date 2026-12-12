@@ -18,7 +18,7 @@ pub mod value;
 pub use assets::{Assets, ObjRef};
 pub use bundle::Bundle;
 pub use scene::{GameObject, Mat4, SceneObject, Transform};
-pub use sprite::SpriteInfo;
+pub use sprite::{SpriteCache, SpriteInfo};
 pub use texture::Image;
 pub use serialized::{ObjectInfo, SerializedFile, class};
 pub use value::{PPtr, Value};

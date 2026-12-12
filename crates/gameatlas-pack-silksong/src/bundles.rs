@@ -14,8 +14,11 @@ pub fn find_aa(game: &Path) -> Result<PathBuf> {
         game.to_path_buf(),
         game.join("StreamingAssets/aa/StandaloneLinux64"),
         game.join("StreamingAssets/aa/StandaloneWindows64"),
+        game.join("StreamingAssets/aa/StandaloneOSX"),
         game.join("Hollow Knight Silksong_Data/StreamingAssets/aa/StandaloneLinux64"),
         game.join("Hollow Knight Silksong_Data/StreamingAssets/aa/StandaloneWindows64"),
+        game.join("Hollow Knight Silksong_Data/StreamingAssets/aa/StandaloneOSX"),
+        game.join("Contents/Resources/Data/StreamingAssets/aa/StandaloneOSX"),
     ];
     tries
         .into_iter()

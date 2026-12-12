@@ -6,8 +6,7 @@
 //! `map = room_center − size/2 + scene_pos / tilemap × size`, `size` = the room sprite's size (pixels / 100).
 
 use anyhow::{Context, Result};
-use gameatlas_unity::{Assets, Image, ObjRef, class};
-use std::collections::HashMap;
+use gameatlas_unity::{Assets, Image, ObjRef, SpriteCache, class};
 
 #[derive(Debug, Clone)]
 pub struct Room {
@@ -148,95 +147,6 @@ pub fn read(a: &Assets, file: usize) -> Result<GameMap> {
     Ok(GameMap { rooms, pins })
 }
 
-/// Over-composite `src` (straight alpha) onto `dst` at (`x`, `y`) from the top left.
-fn over(dst: &mut Image, src: &Image, x: i64, y: i64) {
-    for sy in 0..src.height as i64 {
-        let dy = y + sy;
-        if dy < 0 || dy >= dst.height as i64 {
-            continue;
-        }
-        for sx in 0..src.width as i64 {
-            let dx = x + sx;
-            if dx < 0 || dx >= dst.width as i64 {
-                continue;
-            }
-            let s = ((sy * src.width as i64 + sx) * 4) as usize;
-            let d = ((dy * dst.width as i64 + dx) * 4) as usize;
-            let sa = u32::from(src.rgba[s + 3]);
-            if sa == 0 {
-                continue;
-            }
-            for c in 0..3 {
-                let v = (u32::from(src.rgba[s + c]) * sa + u32::from(dst.rgba[d + c]) * (255 - sa)) / 255;
-                dst.rgba[d + c] = v as u8;
-            }
-            dst.rgba[d + 3] = (sa + u32::from(dst.rgba[d + 3]) * (255 - sa) / 255) as u8;
-        }
-    }
-}
-
-/// Nearest-neighbour resize (room scales are within a few per cent of 1).
-fn resize(img: &Image, w: u32, h: u32) -> Image {
-    if (img.width, img.height) == (w, h) {
-        return img.clone();
-    }
-    let mut out = Image::new(w.max(1), h.max(1));
-    for y in 0..out.height {
-        for x in 0..out.width {
-            let sx = (u64::from(x) * u64::from(img.width) / u64::from(out.width)) as u32;
-            let sy = (u64::from(y) * u64::from(img.height) / u64::from(out.height)) as u32;
-            let i = ((y * out.width + x) * 4) as usize;
-            out.rgba[i..i + 4].copy_from_slice(&img.pixel(sx, sy));
-        }
-    }
-    out
-}
-
-/// A sprite's full-size picture, decoding each atlas page once.
-pub struct SpriteCache<'a> {
-    a: &'a Assets,
-    pages: HashMap<ObjRef, Image>,
-}
-
-impl<'a> SpriteCache<'a> {
-    pub fn new(a: &'a Assets) -> Self {
-        Self { a, pages: HashMap::new() }
-    }
-
-    pub fn image(&mut self, s: ObjRef) -> Result<Image> {
-        let info = self.a.sprite(s)?;
-        let tex = info.texture.with_context(|| format!("sprite {}: texture not loaded", info.name))?;
-        if !self.pages.contains_key(&tex) {
-            let img = self.a.texture(tex)?;
-            self.pages.insert(tex, img);
-        }
-        let page = &self.pages[&tex];
-        let [x, y, w, h] = info.texture_rect.map(|f| f.round().max(0.0) as u32);
-        let mut out = page.crop(x, page.height.saturating_sub(y + h), w, h);
-        if info.packed() {
-            match info.packing_rotation() {
-                1 => out.flip_horizontal(),
-                2 => out.flip_vertical(),
-                3 => {
-                    out.flip_horizontal();
-                    out.flip_vertical();
-                }
-                4 => out = out.rotate_cw(),
-                _ => {}
-            }
-        }
-        let (fw, fh) = (info.rect[2].round().max(1.0) as u32, info.rect[3].round().max(1.0) as u32);
-        if (out.width, out.height) == (fw, fh) {
-            return Ok(out);
-        }
-        let mut full = Image::new(fw, fh);
-        let ox = info.texture_rect_offset[0].round().max(0.0) as u32;
-        let oy = fh.saturating_sub(info.texture_rect_offset[1].round().max(0.0) as u32 + out.height);
-        full.blit(&out, ox, oy);
-        Ok(full)
-    }
-}
-
 /// The whole map as one picture, `px` pixels per map unit, on a dark background, covering `bounds`.
 pub fn draw(a: &Assets, map: &GameMap, bounds: [f64; 4], px: f64, warnings: &mut Vec<String>) -> Result<Image> {
     let w = ((bounds[2] - bounds[0]) * px).ceil() as u32;
@@ -257,8 +167,8 @@ pub fn draw(a: &Assets, map: &GameMap, bounds: [f64; 4], px: f64, warnings: &mut
         let [x0, _, x1, y1] = r.drawn_rect();
         let pw = ((x1 - x0) * px).round() as u32;
         let ph = ((r.size[1] * r.scale[1]) * px).round() as u32;
-        let pic = resize(&pic, pw, ph);
-        over(&mut img, &pic, ((x0 - bounds[0]) * px).round() as i64, ((bounds[3] - y1) * px).round() as i64);
+        let pic = pic.resize_nearest(pw, ph);
+        img.over(&pic, ((x0 - bounds[0]) * px).round() as i64, ((bounds[3] - y1) * px).round() as i64);
     }
     Ok(img)
 }
@@ -274,18 +184,5 @@ mod tests {
         assert!((p[0] + 1.113).abs() < 1e-9 && (p[1] - 6.614).abs() < 1e-9);
         let p = project([0.0, 0.0], [2.0, 1.0], [100, 50], [0.0, 50.0]);
         assert_eq!(p, [-1.0, 0.5]);
-    }
-
-    #[test]
-    fn over_blends_and_clips() {
-        let mut dst = Image::new(2, 1);
-        dst.rgba = vec![0, 0, 0, 255, 0, 0, 0, 255];
-        let mut src = Image::new(2, 1);
-        src.rgba = vec![255, 255, 255, 255, 255, 0, 0, 0];
-        over(&mut dst, &src, 1, 0);
-        assert_eq!(dst.rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
-        let r = resize(&src, 4, 1);
-        assert_eq!(r.pixel(1, 0), [255, 255, 255, 255]);
-        assert_eq!(r.pixel(2, 0), [255, 0, 0, 0]);
     }
 }

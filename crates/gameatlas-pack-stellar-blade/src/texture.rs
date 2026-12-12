@@ -138,7 +138,7 @@ pub fn decode_pixels(format: &str, data: &[u8], width: u32, height: u32) -> Resu
     let need = w.div_ceil(block) * h.div_ceil(block) * block_bytes;
     let data = data.get(..need).with_context(|| format!("{format} {width}x{height} needs {need} bytes"))?;
     let rgba = if format == "PF_B8G8R8A8" {
-        data.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
+        data.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
     } else {
         let mut px = vec![0u32; w * h];
         let decode = match format {

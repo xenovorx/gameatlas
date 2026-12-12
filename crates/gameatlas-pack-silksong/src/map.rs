@@ -13,8 +13,8 @@
 use crate::bundles::Bundles;
 use crate::scene::{self, Behaviour};
 use anyhow::{Context, Result};
-use gameatlas_unity::{Assets, Image, ObjRef, PPtr};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use gameatlas_unity::{Assets, Image, ObjRef, PPtr, SpriteCache};
+use std::collections::{BTreeMap, HashSet};
 
 pub const ROOT: &str = "Game_Map_Hornet";
 
@@ -188,92 +188,6 @@ pub fn project(center: [f64; 2], size: [f64; 2], tilemap: [u32; 2], pos: [f64; 2
     ]
 }
 
-// --- Drawing (the same method as gameatlas-pack-hollow-knight's map.rs) ---
-
-/// Over-composite `src` (straight alpha) onto `dst` at (`x`, `y`) from the top left.
-fn over(dst: &mut Image, src: &Image, x: i64, y: i64) {
-    for sy in 0..src.height as i64 {
-        let dy = y + sy;
-        if dy < 0 || dy >= dst.height as i64 {
-            continue;
-        }
-        for sx in 0..src.width as i64 {
-            let dx = x + sx;
-            if dx < 0 || dx >= dst.width as i64 {
-                continue;
-            }
-            let s = ((sy * src.width as i64 + sx) * 4) as usize;
-            let d = ((dy * dst.width as i64 + dx) * 4) as usize;
-            let sa = u32::from(src.rgba[s + 3]);
-            if sa == 0 {
-                continue;
-            }
-            for c in 0..3 {
-                dst.rgba[d + c] = ((u32::from(src.rgba[s + c]) * sa + u32::from(dst.rgba[d + c]) * (255 - sa)) / 255) as u8;
-            }
-            dst.rgba[d + 3] = (sa + u32::from(dst.rgba[d + 3]) * (255 - sa) / 255) as u8;
-        }
-    }
-}
-
-/// Nearest-neighbour resize (room scales are within a few per cent of 1).
-fn resize(img: &Image, w: u32, h: u32) -> Image {
-    if (img.width, img.height) == (w, h) {
-        return img.clone();
-    }
-    let mut out = Image::new(w.max(1), h.max(1));
-    for y in 0..out.height {
-        for x in 0..out.width {
-            let sx = (u64::from(x) * u64::from(img.width) / u64::from(out.width)) as u32;
-            let sy = (u64::from(y) * u64::from(img.height) / u64::from(out.height)) as u32;
-            let i = ((y * out.width + x) * 4) as usize;
-            out.rgba[i..i + 4].copy_from_slice(&img.pixel(sx, sy));
-        }
-    }
-    out
-}
-
-/// A sprite's full-size picture, decoding each atlas page once.
-struct SpriteCache<'a> {
-    a: &'a Assets,
-    pages: HashMap<ObjRef, Image>,
-}
-
-impl SpriteCache<'_> {
-    fn image(&mut self, s: ObjRef) -> Result<Image> {
-        let info = self.a.sprite(s)?;
-        let tex = info.texture.with_context(|| format!("sprite {}: texture not loaded", info.name))?;
-        if !self.pages.contains_key(&tex) {
-            let img = self.a.texture(tex)?;
-            self.pages.insert(tex, img);
-        }
-        let page = &self.pages[&tex];
-        let [x, y, w, h] = info.texture_rect.map(|f| f.round().max(0.0) as u32);
-        let mut out = page.crop(x, page.height.saturating_sub(y + h), w, h);
-        if info.packed() {
-            match info.packing_rotation() {
-                1 => out.flip_horizontal(),
-                2 => out.flip_vertical(),
-                3 => {
-                    out.flip_horizontal();
-                    out.flip_vertical();
-                }
-                4 => out = out.rotate_cw(),
-                _ => {}
-            }
-        }
-        let (fw, fh) = (info.rect[2].round().max(1.0) as u32, info.rect[3].round().max(1.0) as u32);
-        if (out.width, out.height) == (fw, fh) {
-            return Ok(out);
-        }
-        let mut full = Image::new(fw, fh);
-        let ox = info.texture_rect_offset[0].round().max(0.0) as u32;
-        let oy = fh.saturating_sub(info.texture_rect_offset[1].round().max(0.0) as u32 + out.height);
-        full.blit(&out, ox, oy);
-        Ok(full)
-    }
-}
-
 /// The whole map as one picture, `px` pixels per map unit, on a dark background, covering `bounds`.
 /// Hidden rooms (alternative versions, rooms revealed later) are drawn first, the others over them.
 pub fn draw(a: &Assets, map: &GameMap, bounds: [f64; 4], px: f64, warnings: &mut Vec<String>) -> Result<Image> {
@@ -283,7 +197,7 @@ pub fn draw(a: &Assets, map: &GameMap, bounds: [f64; 4], px: f64, warnings: &mut
     for p in img.rgba.chunks_mut(4) {
         p.copy_from_slice(&[14, 16, 22, 255]);
     }
-    let mut cache = SpriteCache { a, pages: HashMap::new() };
+    let mut cache = SpriteCache::new(a);
     let mut order: Vec<&Room> = map.rooms.iter().filter(|r| r.sprite.is_some()).collect();
     order.sort_by_key(|r| r.state != 2);
     for r in order {
@@ -295,8 +209,8 @@ pub fn draw(a: &Assets, map: &GameMap, bounds: [f64; 4], px: f64, warnings: &mut
             }
         };
         let [x0, _, x1, y1] = r.rect();
-        let pic = resize(&pic, ((x1 - x0) * px).round().max(1.0) as u32, (r.size[1] * px).round().max(1.0) as u32);
-        over(&mut img, &pic, ((x0 - bounds[0]) * px).round() as i64, ((bounds[3] - y1) * px).round() as i64);
+        let pic = pic.resize_nearest(((x1 - x0) * px).round().max(1.0) as u32, (r.size[1] * px).round().max(1.0) as u32);
+        img.over(&pic, ((x0 - bounds[0]) * px).round() as i64, ((bounds[3] - y1) * px).round() as i64);
     }
     Ok(img)
 }

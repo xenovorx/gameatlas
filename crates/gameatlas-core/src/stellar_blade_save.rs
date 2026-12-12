@@ -283,7 +283,7 @@ impl<'a> Reader<'a> {
             Ok(String::from_utf8_lossy(b.strip_suffix(&[0]).unwrap_or(b)).into_owned())
         } else {
             let b = self.take(len.checked_mul(2).context("bad string length")?)?;
-            let mut units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let mut units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
             units.pop_if(|u| *u == 0);
             Ok(String::from_utf16_lossy(&units))
         }

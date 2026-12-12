@@ -28,7 +28,7 @@ pub fn map_texture(map_alias: &str) -> Option<&'static str> {
 /// Keep the walkable area (alpha ≥ 128) grown by a disk of `radius`; the rest turns transparent.
 pub fn cut_out(img: &mut Rgba, radius: usize) {
     let (w, h) = (img.width as usize, img.height as usize);
-    let inside: Vec<bool> = img.data.chunks_exact(4).map(|p| p[3] >= 128).collect();
+    let inside: Vec<bool> = img.data.as_chunks::<4>().0.iter().map(|p| p[3] >= 128).collect();
     // Half-width of the disk at each row offset.
     let spans: Vec<usize> = (0..=radius).map(|dy| (radius * radius - dy * dy).isqrt()).collect();
     let mut keep = vec![false; inside.len()];
@@ -50,7 +50,7 @@ pub fn cut_out(img: &mut Rgba, radius: usize) {
             }
         }
     }
-    for (p, keep) in img.data.chunks_exact_mut(4).zip(keep) {
+    for (p, keep) in img.data.as_chunks_mut::<4>().0.iter_mut().zip(keep) {
         if keep {
             p[3] = 255;
         } else {
@@ -110,13 +110,13 @@ mod tests {
         assert_eq!(at(6, 6), [0; 4], "the corner is outside the disk");
         assert_eq!(at(7, 4), [0; 4]);
         assert_eq!(at(0, 0), [0; 4], "alpha below 128 is outside");
-        assert_eq!(img.data.chunks_exact(4).filter(|p| p[3] == 255).count(), 13);
+        assert_eq!(img.data.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count(), 13);
     }
 
     #[test]
     fn cut_out_handles_the_picture_edge() {
         let mut img = Rgba { width: 4, height: 4, data: [1, 2, 3, 255].repeat(16) };
         cut_out(&mut img, 6);
-        assert!(img.data.chunks_exact(4).all(|p| p == [1, 2, 3, 255]));
+        assert!(img.data.as_chunks::<4>().0.iter().all(|p| *p == [1, 2, 3, 255]));
     }
 }

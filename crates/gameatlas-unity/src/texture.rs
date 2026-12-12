@@ -14,7 +14,14 @@ pub struct Image {
 
 impl Image {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, rgba: vec![0; width as usize * height as usize * 4] }
+        Self::try_new(width, height).expect("image dimensions overflow")
+    }
+
+    pub fn try_new(width: u32, height: u32) -> Result<Self> {
+        let w = usize::try_from(width).context("image width overflow")?;
+        let h = usize::try_from(height).context("image height overflow")?;
+        let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).context("image byte size overflow")?;
+        Ok(Self { width, height, rgba: vec![0; len] })
     }
 
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
@@ -84,6 +91,50 @@ impl Image {
         }
         out
     }
+
+    /// Over-composite `src` (straight alpha) onto `self` at (`x`, `y`) from the top left.
+    pub fn over(&mut self, src: &Image, x: i64, y: i64) {
+        for sy in 0..i64::from(src.height) {
+            let dy = y + sy;
+            if dy < 0 || dy >= i64::from(self.height) {
+                continue;
+            }
+            for sx in 0..i64::from(src.width) {
+                let dx = x + sx;
+                if dx < 0 || dx >= i64::from(self.width) {
+                    continue;
+                }
+                let s = ((sy * i64::from(src.width) + sx) * 4) as usize;
+                let d = ((dy * i64::from(self.width) + dx) * 4) as usize;
+                let sa = u32::from(src.rgba[s + 3]);
+                if sa == 0 {
+                    continue;
+                }
+                for c in 0..3 {
+                    let v = (u32::from(src.rgba[s + c]) * sa + u32::from(self.rgba[d + c]) * (255 - sa)) / 255;
+                    self.rgba[d + c] = v as u8;
+                }
+                self.rgba[d + 3] = (sa + u32::from(self.rgba[d + 3]) * (255 - sa) / 255) as u8;
+            }
+        }
+    }
+
+    /// Nearest-neighbour resize.
+    pub fn resize_nearest(&self, w: u32, h: u32) -> Image {
+        if (self.width, self.height) == (w, h) {
+            return self.clone();
+        }
+        let mut out = Image::new(w.max(1), h.max(1));
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let sx = (u64::from(x) * u64::from(self.width) / u64::from(out.width)) as u32;
+                let sy = (u64::from(y) * u64::from(self.height) / u64::from(out.height)) as u32;
+                let i = ((y * out.width + x) * 4) as usize;
+                out.rgba[i..i + 4].copy_from_slice(&self.pixel(sx, sy));
+            }
+        }
+        out
+    }
 }
 
 /// Unity `TextureFormat` values decoded here.
@@ -111,17 +162,19 @@ pub struct TextureInfo {
 
 /// Decode the top mip of `data` (bottom row first, as Unity stores it) into a top-row-first RGBA image.
 pub fn decode(data: &[u8], width: u32, height: u32, fmt: i32) -> Result<Image> {
-    let (w, h) = (width as usize, height as usize);
-    let n = w * h;
-    let mut img = Image::new(width, height);
-    let need = |bpp: usize| -> Result<()> {
-        ensure!(data.len() >= n * bpp, "texture data too short: {} bytes for {w}x{h} format {fmt}", data.len());
-        Ok(())
+    let w = usize::try_from(width).context("texture width overflow")?;
+    let h = usize::try_from(height).context("texture height overflow")?;
+    let n = w.checked_mul(h).context("texture dimensions overflow")?;
+    let mut img = Image::try_new(width, height)?;
+    let need = |bpp: usize| -> Result<usize> {
+        let bytes = n.checked_mul(bpp).context("texture byte size overflow")?;
+        ensure!(data.len() >= bytes, "texture data too short: {} bytes for {w}x{h} format {fmt}", data.len());
+        Ok(bytes)
     };
     match fmt {
         format::RGBA32 => {
-            need(4)?;
-            img.rgba.copy_from_slice(&data[..n * 4]);
+            let bytes = need(4)?;
+            img.rgba.copy_from_slice(&data[..bytes]);
         }
         format::ARGB32 | format::BGRA32 | format::RGB24 | format::ALPHA8 | format::R8 => {
             let bpp = match fmt {
@@ -129,8 +182,9 @@ pub fn decode(data: &[u8], width: u32, height: u32, fmt: i32) -> Result<Image> {
                 format::ALPHA8 | format::R8 => 1,
                 _ => 4,
             };
-            need(bpp)?;
-            for (px, out) in data.chunks_exact(bpp).zip(img.rgba.chunks_exact_mut(4)) {
+            let bytes = need(bpp)?;
+            let out_chunks = img.rgba.as_chunks_mut::<4>().0;
+            for (px, out) in data[..bytes].chunks_exact(bpp).zip(out_chunks) {
                 out.copy_from_slice(&match fmt {
                     format::ARGB32 => [px[1], px[2], px[3], px[0]],
                     format::BGRA32 => [px[2], px[1], px[0], px[3]],
@@ -150,7 +204,8 @@ pub fn decode(data: &[u8], width: u32, height: u32, fmt: i32) -> Result<Image> {
                 _ => texture2ddecoder::decode_bc7(data, w, h, &mut px),
             };
             r.map_err(|e| anyhow::anyhow!("texture format {fmt}: {e}"))?;
-            for (p, out) in px.iter().zip(img.rgba.chunks_exact_mut(4)) {
+            let out_chunks = img.rgba.as_chunks_mut::<4>().0;
+            for (p, out) in px.iter().zip(out_chunks) {
                 let [b, g, r, a] = p.to_le_bytes();
                 out.copy_from_slice(&[r, g, b, a]);
             }
@@ -177,8 +232,9 @@ impl Assets {
             let s = v.field("m_StreamData")?;
             let path = s.str_of("path")?;
             ensure!(!path.is_empty(), "{}: no pixel data", info.name);
-            self.resource(path, s.i64_of("offset")? as u64, s.i64_of("size")? as usize)
-                .with_context(|| format!("texture {}", info.name))?
+            let offset = u64::try_from(s.i64_of("offset")?).context("negative stream offset")?;
+            let size = usize::try_from(s.i64_of("size")?).context("negative stream size")?;
+            self.resource(path, offset, size).with_context(|| format!("texture {}", info.name))?
         };
         decode(&data, info.width, info.height, info.format).with_context(|| format!("texture {}", info.name))
     }
@@ -187,8 +243,8 @@ impl Assets {
 fn info_of(v: &Value) -> Result<TextureInfo> {
     Ok(TextureInfo {
         name: v.str_of("m_Name")?.to_string(),
-        width: v.i64_of("m_Width")? as u32,
-        height: v.i64_of("m_Height")? as u32,
+        width: u32::try_from(v.i64_of("m_Width")?).context("negative texture width")?,
+        height: u32::try_from(v.i64_of("m_Height")?).context("negative texture height")?,
         format: v.i64_of("m_TextureFormat")? as i32,
     })
 }
@@ -221,7 +277,7 @@ mod tests {
     #[test]
     fn crop_and_rotate() {
         let mut img = Image::new(3, 2);
-        for (i, p) in img.rgba.chunks_exact_mut(4).enumerate() {
+        for (i, p) in img.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             p[0] = i as u8;
         }
         assert_eq!(img.crop(1, 1, 5, 5).rgba.chunks(4).map(|p| p[0]).collect::<Vec<_>>(), [4, 5]);
@@ -234,5 +290,18 @@ mod tests {
         let mut f = img.clone();
         f.flip_horizontal();
         assert_eq!(f.pixel(0, 0)[0], 2);
+    }
+
+    #[test]
+    fn over_blends_and_clips() {
+        let mut dst = Image::new(2, 1);
+        dst.rgba = vec![0, 0, 0, 255, 0, 0, 0, 255];
+        let mut src = Image::new(2, 1);
+        src.rgba = vec![255, 255, 255, 255, 255, 0, 0, 0];
+        dst.over(&src, 1, 0);
+        assert_eq!(dst.rgba, vec![0, 0, 0, 255, 255, 255, 255, 255]);
+        let r = src.resize_nearest(4, 1);
+        assert_eq!(r.pixel(1, 0), [255, 255, 255, 255]);
+        assert_eq!(r.pixel(2, 0), [255, 0, 0, 0]);
     }
 }
