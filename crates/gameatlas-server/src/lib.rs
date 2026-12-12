@@ -28,6 +28,7 @@
 pub mod address;
 pub mod config;
 pub mod games;
+pub mod updater;
 pub mod wwhd_qr;
 
 pub use config::{CollectorConfig, Config, GameConfig};
@@ -70,6 +71,8 @@ pub struct AppState {
     pub write_lock: Arc<Mutex<()>>,
     /// The game played now on this PC, shared by every game ([`Games`] keeps it up to date).
     pub now_playing: Arc<watch::Sender<Option<NowPlaying>>>,
+    /// Signals active WebSocket sessions to close when the server stops or restarts.
+    pub shutdown: watch::Receiver<bool>,
 }
 
 /// The game played now: its id (address `/g/<id>/`) and name.
@@ -87,7 +90,8 @@ impl AppState {
     /// The same, sharing one pack list between games.
     pub fn with_packs(hub: Hub, packs: Arc<Vec<Pack>>, active: Option<usize>, store: Option<WaypointStore>) -> Self {
         let now_playing = Arc::new(watch::channel(None).0);
-        Self { hub, packs, active, store, write_lock: Arc::new(Mutex::new(())), now_playing }
+        let shutdown = watch::channel(false).1;
+        Self { hub, packs, active, store, write_lock: Arc::new(Mutex::new(())), now_playing, shutdown }
     }
 
     fn active_pack(&self) -> Option<&Pack> {
@@ -289,7 +293,20 @@ fn now_playing_msg(np: Option<NowPlaying>) -> ws::Message {
     to_msg(&ServerMessage::NowPlaying { id, name })
 }
 
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 async fn ws_session(mut socket: ws::WebSocket, st: AppState) {
+    let mut shutdown = st.shutdown.clone();
+    if *shutdown.borrow_and_update() {
+        let _ = socket.send(ws::Message::Close(None)).await;
+        return;
+    }
     let mut frames = st.hub.subscribe_frames();
     let mut waypoints = st.hub.subscribe_waypoints();
     let mut playing = st.now_playing.subscribe();
@@ -309,6 +326,10 @@ async fn ws_session(mut socket: ws::WebSocket, st: AppState) {
 
     loop {
         let msg = tokio::select! {
+            _ = wait_shutdown(&mut shutdown) => {
+                let _ = socket.send(ws::Message::Close(None)).await;
+                return;
+            }
             r = frames.changed() => {
                 if r.is_err() { return; }
                 match frames.borrow_and_update().clone() {

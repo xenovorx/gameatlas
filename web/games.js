@@ -52,6 +52,19 @@ function render(info) {
 
 async function start() {
   document.getElementById("add-phone-btn").addEventListener("click", openAddPhone);
+  const updateBtn = document.getElementById("update-btn");
+  if (updateBtn) {
+    updateBtn.addEventListener("click", openUpdateModal);
+    initUpdateWatch((u) => {
+      if (u && u.has_update && u.latest_version) {
+        updateBtn.textContent = `Update v${u.latest_version}`;
+        updateBtn.classList.add("on");
+      } else {
+        updateBtn.textContent = "Updates";
+        updateBtn.classList.remove("on");
+      }
+    });
+  }
   let info;
   try {
     info = await (await fetch("/api/games")).json();

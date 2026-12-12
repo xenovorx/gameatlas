@@ -1057,7 +1057,13 @@ function setMenu(open) {
 }
 $("menu-btn").addEventListener("click", (e) => { e.stopPropagation(); setMenu($("menu").hidden); });
 $("menu-phone").addEventListener("click", () => { setMenu(false); openAddPhone(); });
+$("menu-update").addEventListener("click", () => { setMenu(false); openUpdateModal(); });
 document.addEventListener("click", (e) => { if (!$("menu").hidden && !$("menu").contains(e.target)) setMenu(false); });
+initUpdateWatch((u) => {
+  const has = Boolean(u && u.has_update);
+  $("menu-btn").classList.toggle("has-update", has);
+  $("menu-update").textContent = has && u.latest_version ? `Update to v${u.latest_version}` : "Updates";
+});
 
 async function start() {
   try {

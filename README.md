@@ -4,8 +4,7 @@ A local-first live companion map for PC games, ports and recompilations. One Rus
 mobile-friendly map to any browser on your network: the player's position and heading, the right
 floor and era, collectibles ticked off as you get them, and your own pins.
 
-Status: **v0.1**: mock player, telemetry-file collector, demo pack, and a live **Longshot** (Ocarina of Time) collector
-with a pack built from your own game files.
+Status: **v0.2**: multi-game hub on one address, mock player, telemetry-file collector, demo pack, live **Longshot** (v3 & v4), **Stellar Blade**, **Wind Waker HD**, **Hollow Knight**, **Hollow Knight: Silksong**, and built-in GitHub Releases self-updates.
 
 ## Run
 
@@ -215,6 +214,22 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 | `collectors/` | Game-side mods: Stellar Blade (UE4SS Lua), Wind Waker HD (*Phone Map QR*, C guest mod), Hollow Knight and Silksong (BepInEx 5 plugins) |
 | `packs/demo` | A small pack drawn for this repo (no game assets) |
 
+## Updates
+
+When running as a server, GameAtlas checks GitHub Releases once 10 seconds after startup and then every 24 hours (only contacting `github.com`).
+
+- **Phone UI:** the **Updates** button on `/` and **☰ → Updates** on `/g/<id>/` show a dot when a newer release is available, let you **Check now**, and offer 1-tap **Update** on Linux and macOS (`.tar.gz` releases). Updates are blocked with `409 Conflict` while a game is playing.
+- **Verification & rollback:** downloads are checked against `SHA256SUMS` before replacing `gameatlas` (and any `gameatlas-pack-*` binaries already in the same folder), keeping `.prev` backups before an atomic swap and `exec` restart.
+- **CLI:** `gameatlas --check-update` checks for a newer version and exits; `gameatlas --update` downloads, verifies, and installs it.
+- **Config (`~/.config/gameatlas/config.toml`):**
+
+```toml
+[update]
+enabled = true                 # set false to turn off automatic checks and self-updates
+# repo = "xenovorx/gameatlas"
+# github_token = "..."         # or GAMEATLAS_GITHUB_TOKEN env var for private forks
+```
+
 ## API
 
 | Route | What |
@@ -222,6 +237,9 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 | `GET /` | Game list (`web/games.html`) |
 | `GET /api/games` | `{url, now_ms, now_playing, games: [{id, name, game_id, collector, has_pack, live, last_live_ms}]}`, the one played now first |
 | `GET /qr.svg` | QR code of `url` |
+| `GET /api/update` | Current update status (`current_version`, `latest_version`, `has_update`, `can_apply`, `playing`) |
+| `POST /api/update/check` | Check GitHub Releases now (same-origin only) |
+| `POST /api/update/apply` | Download, verify `SHA256SUMS`, swap binaries, and restart (same-origin, blocked while playing unless `?force=true`) |
 
 Each game's routes, under `/g/<id>/`:
 

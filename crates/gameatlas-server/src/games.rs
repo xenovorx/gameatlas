@@ -3,16 +3,18 @@
 
 use crate::address::{PublicUrl, QrCache};
 use crate::config::{CollectorConfig, GameConfig, valid_id};
+use crate::updater::{UpdateStatus, Updater};
 use crate::{AppState, NowPlaying, router, spawn_slot_follower};
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Body,
-    extract::State,
-    http::{StatusCode, header},
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
+use serde::Deserialize;
 use gameatlas_core::{
     FileWatcherCollector, Hub, LongshotCollector, LongshotRules, MockCollector, Pack, SaveRules, StellarBladeCollector,
     TeamCherryCollector, TeamCherryRules, WaypointStore, WwhdCollector, load_pack, longshot, now_ms, spawn_collector, team_cherry, wwhd,
@@ -45,22 +47,44 @@ struct Inner {
     qr: QrCache,
     live_for_ms: u64,
     now_playing: Arc<watch::Sender<Option<NowPlaying>>>,
+    updater: Updater,
 }
 
 impl Games {
     /// Set up one hub per game (its pack from `packs`, or from the game's `pack_path`), start every collector,
     /// the slot followers and the now-playing tracker.
     pub fn start(configs: &[GameConfig], packs: Vec<Pack>, store: Option<WaypointStore>, url: impl Into<PublicUrl>) -> Result<Self> {
-        Self::start_with(configs, packs, store, url.into(), LIVE_FOR_MS)
+        Self::start_with_updater(configs, packs, store, url.into(), LIVE_FOR_MS, Updater::disabled())
+    }
+
+    pub fn start_hub(
+        configs: &[GameConfig],
+        packs: Vec<Pack>,
+        store: Option<WaypointStore>,
+        url: impl Into<PublicUrl>,
+        updater: Updater,
+    ) -> Result<Self> {
+        Self::start_with_updater(configs, packs, store, url.into(), LIVE_FOR_MS, updater)
     }
 
     /// [`Games::start`] with another live window (tests).
     pub fn start_with(
         configs: &[GameConfig],
+        packs: Vec<Pack>,
+        store: Option<WaypointStore>,
+        url: PublicUrl,
+        live_for_ms: u64,
+    ) -> Result<Self> {
+        Self::start_with_updater(configs, packs, store, url, live_for_ms, Updater::disabled())
+    }
+
+    pub fn start_with_updater(
+        configs: &[GameConfig],
         mut packs: Vec<Pack>,
         store: Option<WaypointStore>,
         url: PublicUrl,
         live_for_ms: u64,
+        updater: Updater,
     ) -> Result<Self> {
         // Each id becomes a route (`/g/<id>/`): one that can't (a pack folder named oddly) is left out, not a crash.
         let configs: Vec<&GameConfig> = configs
@@ -105,12 +129,13 @@ impl Games {
             spawn_game_collector(&c.pack, &c.collector, pack, &hub, &url)?;
             let mut state = AppState::with_packs(hub, packs.clone(), active, store.clone());
             state.now_playing = now_playing.clone();
+            state.shutdown = updater.subscribe_shutdown();
             spawn_slot_follower(state.clone());
             let name = pack.map(|p| p.bundle.manifest.name.clone()).unwrap_or_else(|| c.pack.clone());
             tracing::info!("game {} ({name}): collector {}", c.pack, c.collector.name());
             games.push(Game { id: c.pack.clone(), name, collector: c.collector.name(), state });
         }
-        let me = Self { inner: Arc::new(Inner { games, url, qr: QrCache::default(), live_for_ms, now_playing }) };
+        let me = Self { inner: Arc::new(Inner { games, url, qr: QrCache::default(), live_for_ms, now_playing, updater }) };
         spawn_now_playing(me.clone());
         Ok(me)
     }
@@ -285,11 +310,14 @@ fn spawn_wwhd_qr(id: String, url: PublicUrl, mod_data: std::path::PathBuf) {
     });
 }
 
-/// The whole server: `/` the game list, `/api/games`, `/qr.svg`, and each game under `/g/<id>/`.
+/// The whole server: `/` the game list, `/api/games`, `/api/update*`, `/qr.svg`, and each game under `/g/<id>/`.
 pub fn hub_router(games: Games) -> Router {
     let mut r = Router::new()
         .route("/", get(games_page))
         .route("/api/games", get(list_games))
+        .route("/api/update", get(get_update))
+        .route("/api/update/check", post(post_update_check))
+        .route("/api/update/apply", post(post_update_apply))
         .route("/qr.svg", get(qr))
         .with_state(games.clone());
     for g in games.list() {
@@ -355,6 +383,101 @@ async fn list_games(State(games): State<Games>) -> impl IntoResponse {
     list.sort_by_key(|(i, g)| (playing.as_deref() != Some(g.id), std::cmp::Reverse(g.last_live_ms), *i));
     let list: Vec<GameInfo> = list.into_iter().map(|(_, g)| g).collect();
     Json(serde_json::json!({ "url": games.url(), "now_ms": now, "now_playing": playing, "games": list }))
+}
+
+#[derive(Serialize)]
+struct UpdatePayload {
+    #[serde(flatten)]
+    status: UpdateStatus,
+    enabled: bool,
+    playing: bool,
+    playing_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApplyOpts {
+    #[serde(default)]
+    force: bool,
+}
+
+fn same_origin(headers: &HeaderMap) -> bool {
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
+    {
+        return false;
+    }
+    let Some(orig) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(orig) else {
+        return false;
+    };
+    let Some(orig_host) = url.host_str() else {
+        return false;
+    };
+    let orig_authority = match url.port() {
+        Some(p) => format!("{orig_host}:{p}"),
+        None => orig_host.to_string(),
+    };
+    orig_authority.eq_ignore_ascii_case(host)
+}
+
+fn update_payload(games: &Games, status: UpdateStatus) -> UpdatePayload {
+    let np = games.now_playing();
+    UpdatePayload { status, enabled: games.inner.updater.is_enabled(), playing: np.is_some(), playing_name: np.map(|n| n.name) }
+}
+
+async fn get_update(State(games): State<Games>) -> impl IntoResponse {
+    let status = games.inner.updater.status().await;
+    Json(update_payload(&games, status))
+}
+
+async fn post_update_check(headers: HeaderMap, State(games): State<Games>) -> Response {
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    }
+    if !games.inner.updater.is_enabled() {
+        return (StatusCode::FORBIDDEN, "Updates are disabled in config.toml.").into_response();
+    }
+    let status = games.inner.updater.check().await;
+    Json(update_payload(&games, status)).into_response()
+}
+
+async fn post_update_apply(
+    headers: HeaderMap,
+    Query(opts): Query<ApplyOpts>,
+    State(games): State<Games>,
+) -> Response {
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    }
+    if !opts.force
+        && let Some(np) = games.now_playing()
+    {
+        return (StatusCode::CONFLICT, format!("{} is currently playing — finish playing before updating.", np.name)).into_response();
+    }
+    match games.inner.updater.apply().await {
+        Ok(res) => {
+            let up = games.inner.updater.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                up.trigger_restart();
+            });
+            Json(serde_json::json!({
+                "ok": true,
+                "version": res.version,
+                "updated_binaries": res.updated_binaries,
+                "restarting": true,
+            }))
+            .into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -582,6 +705,98 @@ mod tests {
         assert_eq!(get(&app, "/g/missing/api/pack").await.0, StatusCode::NOT_FOUND);
         let list = get_json(&app, "/api/games").await;
         assert_eq!((list["games"][0]["name"].as_str(), list["games"][0]["has_pack"].as_bool()), (Some("missing"), Some(false)));
+    }
+
+    #[tokio::test]
+    async fn update_routes_enforce_origin_and_playing_guard() {
+        let packs = two_packs();
+        let games = start(packs.path(), "[[game]]\npack = \"demo\"\ncollector = \"mock\"", LIVE_FOR_MS);
+        let app = hub_router(games.clone());
+
+        let u = get_json(&app, "/api/update").await;
+        assert_eq!(u["current_version"], crate::updater::CURRENT_VERSION);
+        assert_eq!(u["has_update"], false);
+
+        // Cross-origin POSTs must be rejected
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/update/check")
+                    .header(header::HOST, "192.0.2.7:8791")
+                    .header(header::ORIGIN, "http://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/update/check")
+                    .header(header::HOST, "192.0.2.7:8791")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Wait for mock collector to mark demo as playing, then ensure /api/update/apply returns 409 Conflict
+        until(async || !get_json(&app, "/api/games").await["now_playing"].is_null()).await;
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/update/apply")
+                    .header(header::HOST, "192.0.2.7:8791")
+                    .header(header::ORIGIN, "http://192.0.2.7:8791")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn restart_signal_closes_open_websocket_and_exits_serve() {
+        let packs = two_packs();
+        let cfg = Config::parse("[[game]]\npack = \"demo\"\ncollector = \"none\"").unwrap();
+        let updater = Updater::new(Default::default());
+        let games = Games::start_hub(
+            &cfg.games,
+            discover_packs(packs.path()).unwrap(),
+            None,
+            "http://192.0.2.7:8791/",
+            updater.clone(),
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut shutdown_rx = updater.subscribe_shutdown();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, hub_router(games))
+                .with_graceful_shutdown(async move {
+                    while !*shutdown_rx.borrow_and_update() {
+                        if shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/g/demo/ws")).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), ws.next()).await.unwrap().unwrap().unwrap();
+        assert!(first.to_text().unwrap().contains("\"hello\""));
+
+        updater.trigger_restart();
+        let res = tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap().unwrap();
+        assert!(res.is_ok());
+        assert!(updater.should_restart());
     }
 }
 

@@ -8,9 +8,11 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use gameatlas_core::{WaypointStore, discover_packs, load_pack, longshot, stellar_blade};
 use gameatlas_server::address::PublicUrl;
+use gameatlas_server::updater::{Updater, spawn_background_checker};
 use gameatlas_server::{CollectorConfig, Config, GameConfig, Games, hub_router};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use tokio::sync::watch;
 
 #[derive(Parser, Debug)]
 #[command(name = "gameatlas", version, about = "Local-first live companion map for PC games, ports and recomps")]
@@ -61,6 +63,12 @@ struct Args {
     /// Don't print the QR code.
     #[arg(long)]
     no_qr: bool,
+    /// Check GitHub Releases for a newer version and exit.
+    #[arg(long, conflicts_with_all = ["mock", "update"])]
+    check_update: bool,
+    /// Download, verify, and install the latest GameAtlas release and exit.
+    #[arg(long, conflicts_with_all = ["mock", "check_update"])]
+    update: bool,
 }
 
 fn data_dir() -> PathBuf {
@@ -135,11 +143,21 @@ fn legacy_game(args: &Args, packs: &[gameatlas_core::Pack]) -> Result<Option<Gam
     Ok(Some(GameConfig { pack, pack_path: None, collector }))
 }
 
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+    let orig_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let exe_path = std::env::current_exe().context("locating current gameatlas executable")?;
     let args = Args::parse();
     let single = args.mock
         || args.telemetry_file.is_some()
@@ -160,6 +178,30 @@ async fn main() -> Result<()> {
             None => Config::default(),
         },
     };
+
+    let updater = Updater::new(config.update.clone()).with_exe_path(exe_path.clone());
+    if args.check_update {
+        let st = updater.check().await;
+        if !st.checked_ok {
+            bail!("{}", st.error.unwrap_or_else(|| "update check failed".into()));
+        }
+        if st.has_update {
+            println!(
+                "Update available: v{} (installed v{})\n{}",
+                st.latest_version.as_deref().unwrap_or("?"),
+                st.current_version,
+                st.release_url.as_deref().unwrap_or("")
+            );
+        } else {
+            println!("GameAtlas v{} is up to date.", st.current_version);
+        }
+        return Ok(());
+    }
+    if args.update {
+        let res = updater.apply().await?;
+        println!("Updated to v{} ({}).", res.version, res.updated_binaries.join(", "));
+        return Ok(());
+    }
 
     let packs = if let Some(p) = &args.pack_path {
         vec![load_pack(p).with_context(|| format!("loading pack {}", p.display()))?]
@@ -197,7 +239,10 @@ async fn main() -> Result<()> {
     let url = public.get();
 
     let state_dir = args.state_dir.clone().or_else(|| config.state_dir.clone()).unwrap_or_else(|| data_dir().join("state"));
-    let games = Games::start(&games, packs, Some(WaypointStore::new(state_dir)), public)?;
+    let games = Games::start_hub(&games, packs, Some(WaypointStore::new(state_dir)), public, updater.clone())?;
+    if config.update.enabled && !args.mock {
+        spawn_background_checker(updater.clone());
+    }
     if games.list().is_empty() {
         tracing::warn!("no games: build a Map Pack, or pass --mock, --longshot, --stellar-blade or --telemetry-file (Wind Waker HD: config.toml)");
     }
@@ -210,10 +255,41 @@ async fn main() -> Result<()> {
     }
     println!("Scan with your phone (same Wi-Fi), or use \"Add a phone\" in the page's menu. Ctrl+C stops.\n");
 
-    axum::serve(listener, hub_router(games))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+    let mut shutdown_rx = updater.subscribe_shutdown();
+    let mut shutdown_graceful = shutdown_rx.clone();
+    let updater_sig = updater.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            updater_sig.trigger_stop();
+        }
+    });
+    use std::future::IntoFuture;
+    let server = axum::serve(listener, hub_router(games))
+        .with_graceful_shutdown(async move {
+            wait_for_shutdown(&mut shutdown_graceful).await;
         })
-        .await?;
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        res = &mut server => { res?; }
+        _ = async {
+            wait_for_shutdown(&mut shutdown_rx).await;
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        } => {
+            tracing::debug!("shutdown grace window elapsed; stopping listener");
+        }
+    }
+
+    if updater.should_restart() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            tracing::info!("restarting into updated binary {}", exe_path.display());
+            let err = std::process::Command::new(&exe_path).args(&orig_args).exec();
+            return Err(err).with_context(|| format!("exec {}", exe_path.display()));
+        }
+        #[cfg(not(unix))]
+        tracing::info!("update installed; please restart GameAtlas");
+    }
     Ok(())
 }

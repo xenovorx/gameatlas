@@ -44,6 +44,59 @@ use serde::Deserialize;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_update_repo() -> String {
+    "xenovorx/gameatlas".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_update_repo")]
+    pub repo: String,
+    #[serde(default)]
+    pub github_token: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { enabled: true, repo: default_update_repo(), github_token: None }
+    }
+}
+
+impl UpdateConfig {
+    /// Token from `config.toml`, else `GAMEATLAS_GITHUB_TOKEN` env var (empty strings ignored).
+    pub fn effective_token(&self) -> Option<String> {
+        self.github_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("GAMEATLAS_GITHUB_TOKEN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    }
+}
+
+fn valid_repo_slug(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else { return false };
+    let seg_ok = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.contains("..")
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    !name.contains('/') && seg_ok(owner) && seg_ok(name)
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -51,6 +104,8 @@ pub struct Config {
     pub bind: Option<IpAddr>,
     pub packs_dir: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub update: UpdateConfig,
     #[serde(default, rename = "game")]
     pub games: Vec<GameConfig>,
 }
@@ -227,6 +282,9 @@ impl Config {
     }
 
     fn check(&self) -> Result<()> {
+        if !valid_repo_slug(&self.update.repo) {
+            bail!("update.repo `{}`: expected `owner/repo`", self.update.repo);
+        }
         let mut seen = std::collections::HashSet::new();
         for g in &self.games {
             if !valid_id(&g.pack) {
@@ -401,5 +459,31 @@ mod tests {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
         assert!(Config::parse("").unwrap().games.is_empty());
+        assert_eq!(Config::parse("").unwrap().update, UpdateConfig::default());
+    }
+
+    #[test]
+    fn parses_and_checks_update_section() {
+        let c = Config::parse(
+            r#"
+            [update]
+            enabled = false
+            repo = "someone/gameatlas-fork"
+            github_token = "ghp_example"
+            "#,
+        )
+        .unwrap();
+        assert!(!c.update.enabled);
+        assert_eq!(c.update.repo, "someone/gameatlas-fork");
+        assert_eq!(c.update.effective_token().as_deref(), Some("ghp_example"));
+
+        for bad in [
+            "[update]\nunknown_key = 1",
+            "[update]\nrepo = \"https://github.com/a/b\"",
+            "[update]\nrepo = \"../bad\"",
+            "[update]\nrepo = \"onlyone\"",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 }

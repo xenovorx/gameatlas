@@ -58,14 +58,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("qr-old.png"), b"x").unwrap();
         std::fs::write(dir.path().join("live.bin"), b"keep").unwrap();
-        let name = publish("http://192.168.8.23:8791/", dir.path()).unwrap();
+        let name = publish("http://192.0.2.7:8791/", dir.path()).unwrap();
         let txt = std::fs::read_to_string(dir.path().join("url.txt")).unwrap();
-        assert_eq!(txt, format!("{name}\nhttp://192.168.8.23:8791/\n"));
+        assert_eq!(txt, format!("{name}\nhttp://192.0.2.7:8791/\n"));
         let png = std::fs::read(dir.path().join(&name)).unwrap();
         assert_eq!(&png[1..4], b"PNG");
         assert!(!dir.path().join("qr-old.png").exists());
         assert!(dir.path().join("live.bin").exists());
         // The same address keeps the same name.
-        assert_eq!(publish("http://192.168.8.23:8791/", dir.path()).unwrap(), name);
+        assert_eq!(publish("http://192.0.2.7:8791/", dir.path()).unwrap(), name);
     }
 }
