@@ -575,7 +575,12 @@ impl Updater {
             Ok(rel) => {
                 let latest_ver = rel.tag.trim_start_matches(['v', 'V']).to_string();
                 let has_update = is_newer(&rel.tag, &self.inner.current_version);
-                let can_apply = has_update && !cfg!(windows) && rel.asset_name.ends_with(".tar.gz") && rel.sha256.is_some();
+                let platform_ok = if cfg!(windows) {
+                    rel.asset_name.ends_with(".zip")
+                } else {
+                    rel.asset_name.ends_with(".tar.gz")
+                };
+                let can_apply = has_update && platform_ok && rel.sha256.is_some();
                 *self.inner.download_url.write().await = Some(rel.download_url);
                 let next = UpdateStatus {
                     current_version: self.inner.current_version.clone(),
@@ -625,7 +630,10 @@ impl Updater {
         if !st.has_update {
             return Err(user_err(format!("GameAtlas {} is already up to date", self.inner.current_version)));
         }
-        if cfg!(windows) || !st.asset_name.as_deref().unwrap_or("").ends_with(".tar.gz") {
+        let asset_name = st.asset_name.as_deref().unwrap_or("");
+        let is_zip = asset_name.ends_with(".zip");
+        let supported = if cfg!(windows) { is_zip } else { asset_name.ends_with(".tar.gz") };
+        if !supported {
             let url = st.release_url.unwrap_or_else(|| "GitHub Releases".to_string());
             return Err(user_err(format!("Self-update is not supported on this platform; download from {url}")));
         }
@@ -647,7 +655,7 @@ impl Updater {
 
         let pid = std::process::id();
         let tmp_archive = exe_dir.join(format!(".gameatlas-update-{pid}.tmp"));
-        let res = self.download_verify_and_install(&download_url, &expected_sha, &tmp_archive, &exe_dir, pid).await;
+        let res = self.download_verify_and_install(&download_url, &expected_sha, &tmp_archive, &exe_dir, pid, is_zip).await;
         let _ = tokio::fs::remove_file(&tmp_archive).await;
 
         match res {
@@ -675,6 +683,7 @@ impl Updater {
         tmp_archive: &Path,
         exe_dir: &Path,
         pid: u32,
+        is_zip: bool,
     ) -> Result<Vec<String>> {
         let resp = self.fetch_response(download_url, true).await?;
         let mut file = tokio::fs::File::create(tmp_archive)
@@ -703,7 +712,7 @@ impl Updater {
 
         let archive_path = tmp_archive.to_path_buf();
         let dir = exe_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || extract_and_swap(&archive_path, &dir, pid)).await?
+        tokio::task::spawn_blocking(move || extract_and_swap(&archive_path, &dir, pid, is_zip)).await?
     }
 }
 
@@ -723,47 +732,55 @@ fn safe_tar_filename(path: &Path) -> Result<Option<String>> {
     Ok(name)
 }
 
-fn extract_and_swap(archive_path: &Path, exe_dir: &Path, pid: u32) -> Result<Vec<String>> {
+fn keep_archive_binary(fname: &str, exe_dir: &Path) -> bool {
+    let main_name = if cfg!(windows) { "gameatlas.exe" } else { "gameatlas" };
+    fname == main_name || (fname.starts_with("gameatlas-pack-") && exe_dir.join(fname).is_file())
+}
+
+fn cleanup_staged(items: &[(String, PathBuf)]) {
+    for (_, p) in items {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn extract_tar_gz_to_stage(archive_path: &Path, exe_dir: &Path, pid: u32) -> Result<Vec<(String, PathBuf)>> {
     let f = std::fs::File::open(archive_path)?;
     let gz = GzDecoder::new(f);
     let mut archive = Archive::new(gz);
     let mut staged: Vec<(String, PathBuf)> = Vec::new();
-
-    let cleanup = |items: &[(String, PathBuf)]| {
-        for (_, p) in items {
-            let _ = std::fs::remove_file(p);
-        }
-    };
+    let mut total_bytes: u64 = 0;
 
     for entry in archive.entries()? {
         let mut entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                cleanup(&staged);
+                cleanup_staged(&staged);
                 return Err(e.into());
             }
         };
         let etype = entry.header().entry_type();
         if etype.is_symlink() || etype.is_hard_link() {
-            cleanup(&staged);
+            cleanup_staged(&staged);
             bail!("refusing symlink/hardlink inside update archive");
         }
         let path = entry.path()?.into_owned();
-        let Some(fname) = safe_tar_filename(&path).inspect_err(|_| cleanup(&staged))? else {
+        let Some(fname) = safe_tar_filename(&path).inspect_err(|_| cleanup_staged(&staged))? else {
             continue;
         };
-        if !etype.is_file() {
+        if !etype.is_file() || !keep_archive_binary(&fname, exe_dir) || staged.iter().any(|(n, _)| n == &fname) {
             continue;
         }
-        let keep = fname == "gameatlas" || (fname.starts_with("gameatlas-pack-") && exe_dir.join(&fname).is_file());
-        if !keep || staged.iter().any(|(n, _)| n == &fname) {
-            continue;
+        let size = entry.header().size().unwrap_or(0);
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_ARCHIVE_BYTES as u64 {
+            cleanup_staged(&staged);
+            bail!("extracted binaries exceed maximum size");
         }
         let stage_path = exe_dir.join(format!(".{fname}.new.{pid}"));
-        let mut out = std::fs::File::create(&stage_path).inspect_err(|_| cleanup(&staged))?;
+        let mut out = std::fs::File::create(&stage_path).inspect_err(|_| cleanup_staged(&staged))?;
         if let Err(e) = std::io::copy(&mut entry, &mut out) {
             let _ = std::fs::remove_file(&stage_path);
-            cleanup(&staged);
+            cleanup_staged(&staged);
             return Err(e.into());
         }
         out.sync_all().ok();
@@ -775,20 +792,91 @@ fn extract_and_swap(archive_path: &Path, exe_dir: &Path, pid: u32) -> Result<Vec
         }
         staged.push((fname, stage_path));
     }
+    Ok(staged)
+}
 
-    if !staged.iter().any(|(n, _)| n == "gameatlas") {
-        cleanup(&staged);
-        bail!("update archive did not contain `gameatlas` binary");
+fn extract_zip_to_stage(archive_path: &Path, exe_dir: &Path, pid: u32) -> Result<Vec<(String, PathBuf)>> {
+    let f = std::fs::File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(f)?;
+    let mut staged: Vec<(String, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for i in 0..archive.len() {
+        let mut file = match archive.by_index(i) {
+            Ok(f) => f,
+            Err(e) => {
+                cleanup_staged(&staged);
+                return Err(e.into());
+            }
+        };
+        if file.is_dir() {
+            continue;
+        }
+        if file.unix_mode().is_some_and(|m| (m & 0o170000) == 0o120000) {
+            cleanup_staged(&staged);
+            bail!("refusing symlink inside update zip");
+        }
+        let Some(raw_name) = file.enclosed_name().map(|p| p.to_path_buf()) else {
+            cleanup_staged(&staged);
+            bail!("unsafe path inside update zip: {}", file.name());
+        };
+        let Some(fname) = safe_tar_filename(&raw_name).inspect_err(|_| cleanup_staged(&staged))? else {
+            continue;
+        };
+        if !keep_archive_binary(&fname, exe_dir) || staged.iter().any(|(n, _)| n == &fname) {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(file.size());
+        if total_bytes > MAX_ARCHIVE_BYTES as u64 {
+            cleanup_staged(&staged);
+            bail!("extracted binaries exceed maximum size");
+        }
+        let stage_path = exe_dir.join(format!(".{fname}.new.{pid}"));
+        let mut out = std::fs::File::create(&stage_path).inspect_err(|_| cleanup_staged(&staged))?;
+        if let Err(e) = std::io::copy(&mut file, &mut out) {
+            let _ = std::fs::remove_file(&stage_path);
+            cleanup_staged(&staged);
+            return Err(e.into());
+        }
+        out.sync_all().ok();
+        drop(out);
+        staged.push((fname, stage_path));
+    }
+    Ok(staged)
+}
+
+fn extract_and_swap(archive_path: &Path, exe_dir: &Path, pid: u32, is_zip: bool) -> Result<Vec<String>> {
+    let staged = if is_zip {
+        extract_zip_to_stage(archive_path, exe_dir, pid)?
+    } else {
+        extract_tar_gz_to_stage(archive_path, exe_dir, pid)?
+    };
+    let main_name = if cfg!(windows) { "gameatlas.exe" } else { "gameatlas" };
+    if !staged.iter().any(|(n, _)| n == main_name) {
+        cleanup_staged(&staged);
+        bail!("update archive did not contain `{main_name}` binary");
     }
     #[cfg(target_os = "linux")]
     {
         use std::io::Read;
         for (name, stage_path) in &staged {
             let mut head = [0u8; 4];
-            let mut mf = std::fs::File::open(stage_path).inspect_err(|_| cleanup(&staged))?;
+            let mut mf = std::fs::File::open(stage_path).inspect_err(|_| cleanup_staged(&staged))?;
             if mf.read_exact(&mut head).is_err() || &head != b"\x7fELF" {
-                cleanup(&staged);
+                cleanup_staged(&staged);
                 bail!("extracted `{name}` is not a valid ELF binary");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Read;
+        for (name, stage_path) in &staged {
+            let mut head = [0u8; 2];
+            let mut mf = std::fs::File::open(stage_path).inspect_err(|_| cleanup_staged(&staged))?;
+            if mf.read_exact(&mut head).is_err() || &head != b"MZ" {
+                cleanup_staged(&staged);
+                bail!("extracted `{name}` is not a valid PE executable");
             }
         }
     }
@@ -796,15 +884,33 @@ fn extract_and_swap(archive_path: &Path, exe_dir: &Path, pid: u32) -> Result<Vec
     let mut updated = Vec::with_capacity(staged.len());
     for (name, stage_path) in &staged {
         let dest = exe_dir.join(name);
-        if dest.is_file() {
-            let prev = exe_dir.join(format!("{name}.prev"));
-            if let Err(e) = std::fs::copy(&dest, &prev) {
+        let prev = exe_dir.join(format!("{name}.prev"));
+        if cfg!(windows) {
+            let had_prev = dest.is_file();
+            if had_prev {
+                let _ = std::fs::remove_file(&prev);
+                if let Err(e) = std::fs::rename(&dest, &prev) {
+                    cleanup_staged(&staged);
+                    return Err(e).with_context(|| format!("moving running {} aside", dest.display()));
+                }
+            }
+            if let Err(e) = std::fs::rename(stage_path, &dest) {
+                if had_prev {
+                    let _ = std::fs::rename(&prev, &dest);
+                }
+                cleanup_staged(&staged);
+                return Err(e).with_context(|| format!("replacing {}", dest.display()));
+            }
+        } else {
+            if dest.is_file()
+                && let Err(e) = std::fs::copy(&dest, &prev)
+            {
                 tracing::warn!("backing up {} to {}: {e}", dest.display(), prev.display());
             }
-        }
-        if let Err(e) = std::fs::rename(stage_path, &dest) {
-            cleanup(&staged);
-            return Err(e).with_context(|| format!("replacing {}", dest.display()));
+            if let Err(e) = std::fs::rename(stage_path, &dest) {
+                cleanup_staged(&staged);
+                return Err(e).with_context(|| format!("replacing {}", dest.display()));
+            }
         }
         updated.push(name.clone());
     }
@@ -1252,5 +1358,39 @@ mod tests {
         let st = up.check().await;
         assert!(!st.checked_ok);
         assert_eq!(st.error.as_deref(), Some("No release published yet"));
+    }
+
+    #[test]
+    fn zip_extract_stages_binaries_and_rejects_traversal() {
+        use std::io::Write;
+        let main_name = if cfg!(windows) { "gameatlas.exe" } else { "gameatlas" };
+        let tmp = tempfile::tempdir().unwrap();
+        let good_zip = tmp.path().join("good.zip");
+        {
+            let f = std::fs::File::create(&good_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file(main_name, opts).unwrap();
+            zw.write_all(b"binary-bytes").unwrap();
+            zw.start_file("extra.txt", opts).unwrap();
+            zw.write_all(b"ignored").unwrap();
+            zw.finish().unwrap();
+        }
+        let staged = extract_zip_to_stage(&good_zip, tmp.path(), 99).unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].0, main_name);
+        assert_eq!(std::fs::read(&staged[0].1).unwrap(), b"binary-bytes");
+        cleanup_staged(&staged);
+
+        let bad_zip = tmp.path().join("bad.zip");
+        {
+            let f = std::fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escape", opts).unwrap();
+            zw.write_all(b"bad").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(extract_zip_to_stage(&bad_zip, tmp.path(), 99).is_err());
     }
 }

@@ -24,6 +24,23 @@ function render(info) {
   box.replaceChildren();
   const sub = document.getElementById("games-sub");
   sub.textContent = info.games.length ? "Pick a game" : "No games set up on this PC yet";
+  if (!info.games.length) {
+    const card = document.createElement("div");
+    card.className = "setup-card";
+    const title = document.createElement("div");
+    title.className = "setup-title";
+    title.textContent = "Welcome to GameAtlas";
+    const msg = document.createElement("p");
+    msg.className = "muted";
+    msg.textContent = "Set up your games right in your browser — GameAtlas scans this PC, builds Map Packs from your game files, and saves your config with no terminal needed.";
+    const go = document.createElement("a");
+    go.className = "chip on";
+    go.href = "/setup";
+    go.textContent = "Set up games";
+    card.append(title, msg, go);
+    box.append(card);
+    return;
+  }
   const last = lastGame.get();
   for (const g of info.games) {
     const row = document.createElement("a");

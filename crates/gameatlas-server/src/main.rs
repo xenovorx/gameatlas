@@ -5,9 +5,10 @@
 //! `--pack-path`) still work: they make a one-game setup and don't read the config file.
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use gameatlas_core::{WaypointStore, discover_packs, load_pack, longshot, stellar_blade};
 use gameatlas_server::address::PublicUrl;
+use gameatlas_server::setup::SetupManager;
 use gameatlas_server::updater::{Updater, spawn_background_checker};
 use gameatlas_server::{CollectorConfig, Config, GameConfig, Games, hub_router};
 use std::net::{IpAddr, SocketAddr};
@@ -63,12 +64,183 @@ struct Args {
     /// Don't print the QR code.
     #[arg(long)]
     no_qr: bool,
+    /// Open the web UI in your browser after starting.
+    #[arg(long, conflicts_with = "no_browser")]
+    open: bool,
+    /// Don't open a browser automatically.
+    #[arg(long)]
+    no_browser: bool,
     /// Check GitHub Releases for a newer version and exit.
     #[arg(long, conflicts_with_all = ["mock", "update"])]
     check_update: bool,
     /// Download, verify, and install the latest GameAtlas release and exit.
     #[arg(long, conflicts_with_all = ["mock", "check_update"])]
     update: bool,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Build a Map Pack from your own game files (also available in the browser at /setup).
+    Pack {
+        #[command(subcommand)]
+        game: PackCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PackCmd {
+    /// Build the Longshot (Ocarina of Time) Map Pack from its `romfs` folder.
+    Longshot {
+        #[arg(long)]
+        romfs: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        only: Vec<String>,
+        #[arg(long)]
+        keep_images: bool,
+    },
+    /// Build the Stellar Blade Map Pack from `SB/Content/Paks` and `Mappings.usmap`.
+    StellarBlade {
+        #[arg(long)]
+        paks: PathBuf,
+        #[arg(long)]
+        usmap: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value = "en")]
+        lang: String,
+    },
+    /// Build The Wind Waker HD Map Pack from your port folder and `location_data.yaml`.
+    Wwhd {
+        #[arg(long)]
+        game: PathBuf,
+        #[arg(long)]
+        locations: PathBuf,
+        #[arg(long)]
+        art: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Build the Hollow Knight Map Pack from `hollow_knight_Data`.
+    HollowKnight {
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 100.0)]
+        px: f64,
+        #[arg(long)]
+        geo_rocks: bool,
+    },
+    /// Build the Hollow Knight: Silksong Map Pack from your game folder.
+    Silksong {
+        #[arg(long)]
+        game: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 100.0)]
+        px: f64,
+    },
+}
+
+fn run_pack_cmd(cmd: PackCmd, default_packs_dir: &std::path::Path) -> Result<()> {
+    let t = std::time::Instant::now();
+    match cmd {
+        PackCmd::Longshot { romfs, out, only, keep_images } => {
+            let out = out.unwrap_or_else(|| default_packs_dir.join("oot-longshot"));
+            let s = gameatlas_pack_oot_longshot::build::build(
+                &romfs,
+                &out,
+                &gameatlas_pack_oot_longshot::build::Options { only, keep_images },
+            )?;
+            for skip in &s.skipped {
+                eprintln!("skipped {skip}");
+            }
+            println!(
+                "{} scenes, {} map layers, {} markers, {} tracked flags in {} ({:.1} s)",
+                s.scenes, s.layers, s.markers, s.flags, out.display(), t.elapsed().as_secs_f64()
+            );
+        }
+        PackCmd::StellarBlade { paks, usmap, out, lang } => {
+            let out = out.unwrap_or_else(|| default_packs_dir.join("stellar-blade"));
+            let s = gameatlas_pack_stellar_blade::build::build(&gameatlas_pack_stellar_blade::build::Options {
+                paks,
+                usmap,
+                out: out.clone(),
+                lang,
+            })?;
+            for w in &s.warnings {
+                eprintln!("warning: {w}");
+            }
+            println!(
+                "{} scenes, {} map layers, {} markers in {} ({:.1} s)",
+                s.scenes, s.layers, s.markers, out.display(), t.elapsed().as_secs_f64()
+            );
+        }
+        PackCmd::Wwhd { game, locations, art, out } => {
+            let out = out.unwrap_or_else(|| default_packs_dir.join("wwhd"));
+            let s = gameatlas_pack_wwhd::build::build(&gameatlas_pack_wwhd::build::Options {
+                game,
+                locations,
+                art,
+                out: out.clone(),
+            })?;
+            for w in &s.warnings {
+                eprintln!("warning: {w}");
+            }
+            println!(
+                "{} markers, {} scenes, {} map layers, {} islands in {} ({:.1} s)",
+                s.markers, s.scenes, s.layers, s.overlays, out.display(), t.elapsed().as_secs_f64()
+            );
+        }
+        PackCmd::HollowKnight { data, out, px, geo_rocks } => {
+            let out = out.unwrap_or_else(|| default_packs_dir.join("hollow-knight"));
+            let s = gameatlas_pack_hollow_knight::build::build(&gameatlas_pack_hollow_knight::build::Options {
+                data,
+                out: out.clone(),
+                px,
+                geo_rocks,
+            })?;
+            for w in &s.warnings {
+                eprintln!("warning: {w}");
+            }
+            println!(
+                "{} levels, {} map rooms, {} markers, {} icons in {} ({:.1} s)",
+                s.levels, s.rooms, s.markers, s.icons, out.display(), t.elapsed().as_secs_f64()
+            );
+        }
+        PackCmd::Silksong { game, out, px } => {
+            let out = out.unwrap_or_else(|| default_packs_dir.join("silksong"));
+            let s = gameatlas_pack_silksong::build::build(&gameatlas_pack_silksong::build::Options {
+                game,
+                out: out.clone(),
+                px,
+            })?;
+            for w in &s.warnings {
+                eprintln!("warning: {w}");
+            }
+            println!(
+                "{} scenes, {} map rooms, {} markers, {} icons in {} ({:.1} s)",
+                s.scenes, s.rooms, s.markers, s.icons, out.display(), t.elapsed().as_secs_f64()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    let res = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let res = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = res {
+        tracing::debug!("could not open browser for {url}: {e}");
+    }
 }
 
 fn data_dir() -> PathBuf {
@@ -158,7 +330,11 @@ async fn main() -> Result<()> {
         .init();
     let orig_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let exe_path = std::env::current_exe().context("locating current gameatlas executable")?;
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(Cmd::Pack { game }) = args.cmd.take() {
+        let dir = args.packs_dir.clone().unwrap_or_else(|| data_dir().join("packs"));
+        return run_pack_cmd(game, &dir);
+    }
     let single = args.mock
         || args.telemetry_file.is_some()
         || args.longshot.is_some()
@@ -203,19 +379,17 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let packs_dir = args.packs_dir.clone().or_else(|| config.packs_dir.clone()).unwrap_or_else(|| {
+        let local = PathBuf::from("packs");
+        if local.is_dir() { local } else { data_dir().join("packs") }
+    });
     let packs = if let Some(p) = &args.pack_path {
         vec![load_pack(p).with_context(|| format!("loading pack {}", p.display()))?]
+    } else if packs_dir.is_dir() {
+        discover_packs(&packs_dir)?
     } else {
-        let dir = args.packs_dir.clone().or_else(|| config.packs_dir.clone()).unwrap_or_else(|| {
-            let local = PathBuf::from("packs");
-            if local.is_dir() { local } else { data_dir().join("packs") }
-        });
-        if dir.is_dir() {
-            discover_packs(&dir)?
-        } else {
-            tracing::warn!("no packs folder at {}", dir.display());
-            Vec::new()
-        }
+        tracing::warn!("no packs folder at {}", packs_dir.display());
+        Vec::new()
     };
     for p in &packs {
         tracing::info!("pack {} ({}) in {}", p.id(), p.bundle.manifest.name, p.dir.display());
@@ -238,22 +412,43 @@ async fn main() -> Result<()> {
     let public = PublicUrl::for_bind(bind, port);
     let url = public.get();
 
+    let config_path = args.config.clone().or_else(Config::default_path).unwrap_or_else(|| data_dir().join("config.toml"));
+    let setup = SetupManager::new(config_path, packs_dir, data_dir());
     let state_dir = args.state_dir.clone().or_else(|| config.state_dir.clone()).unwrap_or_else(|| data_dir().join("state"));
-    let games = Games::start_hub(&games, packs, Some(WaypointStore::new(state_dir)), public, updater.clone())?;
+    let games = Games::start_with_setup(
+        &games,
+        packs,
+        Some(WaypointStore::new(state_dir)),
+        public,
+        gameatlas_server::games::LIVE_FOR_MS,
+        updater.clone(),
+        setup,
+    )?;
     if config.update.enabled && !args.mock {
         spawn_background_checker(updater.clone());
     }
-    if games.list().is_empty() {
-        tracing::warn!("no games: build a Map Pack, or pass --mock, --longshot, --stellar-blade or --telemetry-file (Wind Waker HD: config.toml)");
+    let no_games = games.list().is_empty();
+    if no_games {
+        tracing::info!("no games set up yet — open http://localhost:{port}/setup in a browser");
     }
 
     let addr = SocketAddr::new(bind, port);
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
-    println!("\nGameAtlas {} on {url}  (this PC: http://localhost:{port}/)", env!("CARGO_PKG_VERSION"));
+    let local_ui = if no_games {
+        format!("http://localhost:{port}/setup")
+    } else {
+        format!("http://localhost:{port}/")
+    };
+    println!("\nGameAtlas {} on {url}  (this PC: {local_ui})", env!("CARGO_PKG_VERSION"));
     if !args.no_qr {
         print_qr(&url);
     }
     println!("Scan with your phone (same Wi-Fi), or use \"Add a phone\" in the page's menu. Ctrl+C stops.\n");
+
+    let should_open = args.open || (!args.no_browser && !args.no_qr && !args.mock && (cfg!(windows) || no_games));
+    if should_open {
+        open_in_browser(&local_ui);
+    }
 
     let mut shutdown_rx = updater.subscribe_shutdown();
     let mut shutdown_graceful = shutdown_rx.clone();
@@ -263,20 +458,22 @@ async fn main() -> Result<()> {
             updater_sig.trigger_stop();
         }
     });
-    use std::future::IntoFuture;
-    let server = axum::serve(listener, hub_router(games))
-        .with_graceful_shutdown(async move {
-            wait_for_shutdown(&mut shutdown_graceful).await;
-        })
-        .into_future();
-    tokio::pin!(server);
-    tokio::select! {
-        res = &mut server => { res?; }
-        _ = async {
-            wait_for_shutdown(&mut shutdown_rx).await;
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        } => {
-            tracing::debug!("shutdown grace window elapsed; stopping listener");
+    {
+        use std::future::IntoFuture;
+        let server = axum::serve(listener, hub_router(games))
+            .with_graceful_shutdown(async move {
+                wait_for_shutdown(&mut shutdown_graceful).await;
+            })
+            .into_future();
+        tokio::pin!(server);
+        tokio::select! {
+            res = &mut server => { res?; }
+            _ = async {
+                wait_for_shutdown(&mut shutdown_rx).await;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            } => {
+                tracing::debug!("shutdown grace window elapsed; stopping listener");
+            }
         }
     }
 
@@ -288,8 +485,14 @@ async fn main() -> Result<()> {
             let err = std::process::Command::new(&exe_path).args(&orig_args).exec();
             return Err(err).with_context(|| format!("exec {}", exe_path.display()));
         }
-        #[cfg(not(unix))]
-        tracing::info!("update installed; please restart GameAtlas");
+        #[cfg(windows)]
+        {
+            tracing::info!("restarting into updated binary {}", exe_path.display());
+            std::process::Command::new(&exe_path)
+                .args(&orig_args)
+                .spawn()
+                .with_context(|| format!("spawning {}", exe_path.display()))?;
+        }
     }
     Ok(())
 }

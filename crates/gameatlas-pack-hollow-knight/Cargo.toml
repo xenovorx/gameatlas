@@ -11,13 +11,13 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-gameatlas-protocol = { version = "0.2.0", path = "../gameatlas-protocol" }
-gameatlas-unity = { version = "0.2.0", path = "../gameatlas-unity" }
+gameatlas-protocol = { version = "0.3.0", path = "../gameatlas-protocol" }
+gameatlas-unity = { version = "0.3.0", path = "../gameatlas-unity" }
 png = "0.18.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.154"
 
 [dev-dependencies]
-gameatlas-core = { version = "0.2.0", path = "../gameatlas-core" }
+gameatlas-core = { version = "0.3.0", path = "../gameatlas-core" }
 tempfile = "3.27.0"
 toml = "1.2.3"

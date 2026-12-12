@@ -75,17 +75,10 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build release binaries
+      - name: Build release binary
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
-        run: >
-          cargo build --release --target ${{ matrix.target }}
-          -p gameatlas-server
-          -p gameatlas-pack-oot-longshot
-          -p gameatlas-pack-stellar-blade
-          -p gameatlas-pack-wwhd
-          -p gameatlas-pack-hollow-knight
-          -p gameatlas-pack-silksong
+        run: cargo build --release --target ${{ matrix.target }} -p gameatlas-server
 
       - name: Package Unix tarball
         if: matrix.archive == 'tar.gz'
@@ -97,9 +90,7 @@ jobs:
             TAG="v$(python3 -c 'import re; print(re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", open("Cargo.toml").read()).group(1))')"
           fi
           mkdir -p dist stage
-          for bin in gameatlas gameatlas-pack-oot-longshot gameatlas-pack-stellar-blade gameatlas-pack-wwhd gameatlas-pack-hollow-knight gameatlas-pack-silksong; do
-            cp "target/${{ matrix.target }}/release/${bin}" "stage/${bin}"
-          done
+          cp "target/${{ matrix.target }}/release/gameatlas" "stage/gameatlas"
           tar -C stage -czf "dist/gameatlas-${TAG}-${{ matrix.target }}.tar.gz" .
 
       - name: Package Windows zip
@@ -113,10 +104,7 @@ jobs:
             $tag = "v" + $m.Groups[1].Value
           }
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          $bins = @("gameatlas.exe", "gameatlas-pack-oot-longshot.exe", "gameatlas-pack-stellar-blade.exe", "gameatlas-pack-wwhd.exe", "gameatlas-pack-hollow-knight.exe", "gameatlas-pack-silksong.exe")
-          foreach ($b in $bins) {
-            Copy-Item "target\${{ matrix.target }}\release\$b" "stage\$b"
-          }
+          Copy-Item "target\${{ matrix.target }}\release\gameatlas.exe" "stage\gameatlas.exe"
           Compress-Archive -Path "stage\*" -DestinationPath "dist\gameatlas-$tag-${{ matrix.target }}.zip"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

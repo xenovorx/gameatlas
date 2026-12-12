@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/gameatlas-protocol", "crates/gameatlas-core", "crates/gameatlas-server", "crates/gameatlas-pack-oot-longshot", "crates/gameatlas-pack-stellar-blade", "crates/gameatlas-pack-wwhd", "crates/gameatlas-unity", "crates/gameatlas-pack-hollow-knight", "crates/gameatlas-pack-silksong"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 repository = "https://github.com/xenovorx/gameatlas"

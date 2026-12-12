@@ -10,11 +10,11 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-gameatlas-protocol = { version = "0.2.0", path = "../gameatlas-protocol" }
+gameatlas-protocol = { version = "0.3.0", path = "../gameatlas-protocol" }
 oozextract = "0.5.7"
 png = "0.18.1"
 serde_json = "1.0.154"
 texture2ddecoder = "0.1.2"
 
 [dev-dependencies]
-gameatlas-core = { version = "0.2.0", path = "../gameatlas-core" }
+gameatlas-core = { version = "0.3.0", path = "../gameatlas-core" }

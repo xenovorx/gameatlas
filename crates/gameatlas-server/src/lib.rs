@@ -28,6 +28,7 @@
 pub mod address;
 pub mod config;
 pub mod games;
+pub mod setup;
 pub mod updater;
 pub mod wwhd_qr;
 

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14171f">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>GameAtlas Setup</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body class="games-page">
+  <main id="setup-page">
+    <div class="row games-head">
+      <a class="chip" href="/?list">← Games</a>
+      <div class="titles"><div class="zones-title">GameAtlas Setup</div><div id="setup-sub" class="muted">Scanning this PC…</div></div>
+      <button id="add-phone-btn" class="chip" type="button">Add a phone</button>
+    </div>
+
+    <div id="restart-banner" class="setup-banner" hidden>
+      <div class="titles">
+        <strong>Changes saved</strong>
+        <div id="restart-note" class="muted">Restart GameAtlas to load your updated games.</div>
+      </div>
+      <button id="restart-btn" class="chip on" type="button">Restart &amp; Apply</button>
+    </div>
+
+    <div id="job-banner" class="setup-job" hidden></div>
+    <div id="setup-list"></div>
+  </main>
+  <script src="/phone.js"></script>
+  <script src="/setup.js"></script>
+</body>
+</html>

@@ -4,19 +4,48 @@ A local-first live companion map for PC games, ports and recompilations. One Rus
 mobile-friendly map to any browser on your network: the player's position and heading, the right
 floor and era, collectibles ticked off as you get them, and your own pins.
 
-Status: **v0.2**: multi-game hub on one address, mock player, telemetry-file collector, demo pack, live **Longshot** (v3 & v4), **Stellar Blade**, **Wind Waker HD**, **Hollow Knight**, **Hollow Knight: Silksong**, and built-in GitHub Releases self-updates.
+Status: **v0.3**: single static binary with built-in pack builders and browser Setup (`/setup`), multi-game hub, mock player, telemetry-file collector, live **Longshot** (v3 & v4), **Stellar Blade**, **Wind Waker HD**, **Hollow Knight**, **Hollow Knight: Silksong**, and 1-tap GitHub Releases self-updates (Linux, macOS, and Windows).
 
-## Run
+## Install
+
+### Windows (`x86_64`)
+
+**Option A — PowerShell 1-liner** (downloads, verifies `SHA256SUMS`, installs to `%LOCALAPPDATA%\GameAtlas`, adds Start Menu + Startup shortcuts, and opens GameAtlas in your browser):
+
+```powershell
+irm https://raw.githubusercontent.com/xenovorx/gameatlas/main/install.ps1 | iex
+```
+
+**Option B — Manual:** download `gameatlas-v...-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/xenovorx/gameatlas/releases/latest), unzip it, and double-click `gameatlas.exe`. Your browser opens automatically on `http://localhost:8791/setup`.
+
+### Linux / Steam Deck / macOS
+
+**1-line installer** (downloads the latest release, verifies `SHA256SUMS`, installs `~/.local/bin/gameatlas`, and on Linux enables a `systemd --user` background service + app menu shortcut):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xenovorx/gameatlas/main/install.sh | bash
+```
+
+**Manual:** download the `.tar.gz` for your platform and `SHA256SUMS` from [GitHub Releases](https://github.com/xenovorx/gameatlas/releases/latest), verify with `sha256sum --ignore-missing -c SHA256SUMS`, extract `gameatlas` to `~/.local/bin`, and run `gameatlas`. On Linux, if a firewall (`ufw`) is active, allow TCP port `8791` from your home Wi-Fi so your phone can connect (`sudo ufw allow 8791/tcp`).
+
+## First-time setup
+
+1. Open `http://localhost:8791/setup` in your browser (opens automatically on Windows or on first run when no games are configured).
+2. GameAtlas scans your Steam libraries and common game folders for supported games and pre-fills their paths.
+3. Click **Build Map Pack & Add** on each game you want, then click **Restart & Apply**.
+4. Open **Add a phone** (or scan the terminal QR) with your phone on the same Wi-Fi, then use **Add to Home Screen** in your phone's browser.
+
+## Build from source
 
 ```sh
 cargo run -p gameatlas-server -- --mock          # fake player walking around the demo pack
 cargo run -p gameatlas-server -- --telemetry-file /path/to/telemetry.json
-cargo test
+cargo test --workspace
 ```
 
-It prints the LAN address and a QR code; open it on your phone (same Wi-Fi). Options:
+Options:
 `--port` (default 8791), `--bind` (default 0.0.0.0; `127.0.0.1` keeps it on this PC),
-`--packs-dir`, `--pack-path`, `--pack <id>`, `--state-dir`, `--no-qr`, `--config <file>`.
+`--packs-dir`, `--pack-path`, `--pack <id>`, `--state-dir`, `--no-qr`, `--open`, `--no-browser`, `--config <file>`.
 
 ### Every game behind one address
 
@@ -59,11 +88,9 @@ listed without live data.
    launch options, `HOS_CONTROL=/path/to/Longshot/game/longshot.sock %command%` (before any arguments Longshot needs).
    Longshot 3: the line `HOS_CONTROL=longshot.sock` (a name, not a path) in `longshot_env.txt` in the game folder.
    GameAtlas speaks both versions' bridge (Longshot 4 calls the game stream `game`, Longshot 3 `oot`).
-2. Build the map pack from your own copy of the game (maps, markers and icons are read from its `romfs`; nothing
-   from the game is in this repo):
+2. Build the map pack from your own copy of the game (or use `/setup` in the browser; maps, markers and icons are read from `romfs`, nothing from the game is in this repo):
    ```sh
-   cargo run --release -p gameatlas-pack-oot-longshot -- build \
-     --romfs /path/to/Longshot/game/romfs --out ~/.local/share/gameatlas/packs/oot-longshot
+   gameatlas pack longshot --romfs /path/to/Longshot/game/romfs
    ```
 3. Run the server next to the game: `gameatlas --longshot /path/to/Longshot/game` (the game folder or the socket).
 
@@ -88,8 +115,8 @@ Build the map pack from your own copy of the game (the files are only read). The
 from the running game by the UE4SS mod; dump it again after a game update:
 
 ```sh
-gameatlas-pack-stellar-blade build --paks <StellarBlade>/SB/Content/Paks \
-  --usmap <StellarBlade>/SB/Binaries/Win64/ue4ss/Mappings.usmap --out ~/.local/share/gameatlas/packs/stellar-blade
+gameatlas pack stellar-blade --paks <StellarBlade>/SB/Content/Paks \
+  --usmap <StellarBlade>/SB/Binaries/Win64/ue4ss/Mappings.usmap
 ```
 
 It writes markers for camps, cans, supply and passcode boxes, records, corpses, cores, items and vending machines,
@@ -124,8 +151,8 @@ Build the pack from your own copy of the game (only read) and the TWWHD Randomiz
 which file holds each chest or salvage spot):
 
 ```sh
-gameatlas-pack-wwhd build --game <port folder> --locations location_data.yaml \
-  --art ~/.local/share/wwhd-phone-map --out ~/.local/share/gameatlas/packs/wwhd
+gameatlas pack wwhd --game <port folder> --locations location_data.yaml \
+  --art ~/.local/share/wwhd-phone-map
 ```
 
 It writes the 220 chests, sunken treasures and other salvage spots (with their save bits), `stages.json` (each
@@ -151,8 +178,7 @@ save_dir = "<Steam>/steamapps/compatdata/367520/pfx/drive_c/users/steamuser/AppD
 Build the pack from your own copy of the game (only read; about 2 s):
 
 ```sh
-gameatlas-pack-hollow-knight build --data "<Hollow Knight>/hollow_knight_Data" \
-  --out ~/.local/share/gameatlas/packs/hollow-knight
+gameatlas pack hollow-knight --data "<Hollow Knight>/hollow_knight_Data"
 ```
 
 One map, the in-game map composed from its room pictures, with the grubs, mask shards, vessel fragments, charms,
@@ -177,8 +203,7 @@ save_dir = "~/.config/unity3d/Team Cherry/Hollow Knight Silksong/<Steam ID>"
 Build the pack from your own copy of the game (only read; about 10 s, it reads all 590 scene bundles):
 
 ```sh
-gameatlas-pack-silksong build --game "<Steam>/steamapps/common/Hollow Knight Silksong" \
-  --out ~/.local/share/gameatlas/packs/silksong
+gameatlas pack silksong --game "<Steam>/steamapps/common/Hollow Knight Silksong"
 ```
 
 One map, Pharloom, composed from the in-game map's room pictures, with the mask shards, spool fragments, memory
@@ -218,8 +243,8 @@ and a stale one is refused (409) with the current state, redone on it and sent a
 
 When running as a server, GameAtlas checks GitHub Releases once 10 seconds after startup and then every 24 hours (only contacting `github.com`).
 
-- **Phone UI:** the **Updates** button on `/` and **☰ → Updates** on `/g/<id>/` show a dot when a newer release is available, let you **Check now**, and offer 1-tap **Update** on Linux and macOS (`.tar.gz` releases). Updates are blocked with `409 Conflict` while a game is playing.
-- **Verification & rollback:** downloads are checked against `SHA256SUMS` before replacing `gameatlas` (and any `gameatlas-pack-*` binaries already in the same folder), keeping `.prev` backups before an atomic swap and `exec` restart.
+- **Phone UI:** the **Updates** button on `/` and **☰ → Updates** on `/g/<id>/` show a dot when a newer release is available, let you **Check now**, and offer 1-tap **Update** on Linux, macOS, and Windows. Updates are blocked with `409 Conflict` while a game is playing.
+- **Verification & rollback:** downloads are checked against `SHA256SUMS` before replacing `gameatlas` / `gameatlas.exe` (and any `gameatlas-pack-*` binaries already in the same folder), keeping `.prev` backups before an atomic swap and automatic restart.
 - **CLI:** `gameatlas --check-update` checks for a newer version and exits; `gameatlas --update` downloads, verifies, and installs it.
 - **Config (`~/.config/gameatlas/config.toml`):**
 
@@ -235,7 +260,12 @@ enabled = true                 # set false to turn off automatic checks and self
 | Route | What |
 |---|---|
 | `GET /` | Game list (`web/games.html`) |
+| `GET /setup` | Browser game auto-detection, Map Pack builder & `config.toml` setup (`web/setup.html`) |
 | `GET /api/games` | `{url, now_ms, now_playing, games: [{id, name, game_id, collector, has_pack, live, last_live_ms}]}`, the one played now first |
+| `GET /api/setup` | Detected games, current paths, and pack build status |
+| `POST /api/setup/build` | Build a Map Pack and save it into `config.toml` (same-origin only) |
+| `POST /api/setup/remove` | Remove a game from `config.toml` (same-origin only) |
+| `POST /api/setup/restart` | Restart GameAtlas to apply saved setup changes (same-origin only) |
 | `GET /qr.svg` | QR code of `url` |
 | `GET /api/update` | Current update status (`current_version`, `latest_version`, `has_update`, `can_apply`, `playing`) |
 | `POST /api/update/check` | Check GitHub Releases now (same-origin only) |

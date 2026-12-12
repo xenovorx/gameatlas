@@ -40,7 +40,8 @@
 //! collector runs all the time: one whose game is closed just waits. Paths may start with `~/`.
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -281,6 +282,62 @@ impl Config {
         })
     }
 
+    pub fn upsert_game(&mut self, game: GameConfig) {
+        if let Some(existing) = self.games.iter_mut().find(|g| g.pack == game.pack) {
+            *existing = game;
+        } else {
+            self.games.push(game);
+        }
+    }
+
+    pub fn remove_game(&mut self, pack: &str) -> bool {
+        let before = self.games.len();
+        self.games.retain(|g| g.pack != pack);
+        self.games.len() != before
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        self.check()?;
+        let update = (self.update != UpdateConfig::default()).then(|| SerializedUpdate {
+            enabled: self.update.enabled,
+            repo: self.update.repo.clone(),
+            github_token: self.update.github_token.clone(),
+        });
+        let games = self.games.iter().map(SerializedGame::from_game).collect();
+        let doc = SerializedConfig {
+            port: self.port,
+            bind: self.bind,
+            packs_dir: self.packs_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            state_dir: self.state_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            update,
+            game: games,
+        };
+        toml::to_string_pretty(&doc).context("serializing config.toml")
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let content = self.to_toml()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        if path.is_file() {
+            let bak = path.with_extension("toml.bak");
+            if let Err(e) = std::fs::copy(path, &bak) {
+                tracing::warn!("backing up {} to {}: {e}", path.display(), bak.display());
+            }
+        }
+        let tmp = path.with_extension("toml.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path).with_context(|| format!("saving {}", path.display()))?;
+        Ok(())
+    }
+
     fn check(&self) -> Result<()> {
         if !valid_repo_slug(&self.update.repo) {
             bail!("update.repo `{}`: expected `owner/repo`", self.update.repo);
@@ -334,6 +391,94 @@ impl Config {
                 _ => {}
             }
         }
+    }
+}
+
+#[derive(Serialize)]
+struct SerializedConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bind: Option<IpAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packs_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    update: Option<SerializedUpdate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    game: Vec<SerializedGame>,
+}
+
+#[derive(Serialize)]
+struct SerializedUpdate {
+    enabled: bool,
+    repo: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SerializedGame {
+    pack: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pack_path: Option<String>,
+    collector: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    telemetry_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    save_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    save: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qr: Option<bool>,
+}
+
+impl SerializedGame {
+    fn from_game(g: &GameConfig) -> Self {
+        let pstr = |p: &Path| p.to_string_lossy().into_owned();
+        let mut out = Self {
+            pack: g.pack.clone(),
+            pack_path: g.pack_path.as_ref().map(|p| pstr(p)),
+            collector: g.collector.name(),
+            socket: None,
+            telemetry_file: None,
+            save_dir: None,
+            slot: None,
+            live: None,
+            save: None,
+            qr: None,
+        };
+        match &g.collector {
+            CollectorConfig::None | CollectorConfig::Mock => {}
+            CollectorConfig::TelemetryFile { telemetry_file } => {
+                out.telemetry_file = Some(pstr(telemetry_file));
+            }
+            CollectorConfig::Longshot { socket } => {
+                out.socket = socket.as_ref().map(|p| pstr(p));
+            }
+            CollectorConfig::StellarBlade { telemetry_file, save_dir, slot }
+            | CollectorConfig::TeamCherry { telemetry_file, save_dir, slot, .. } => {
+                out.telemetry_file = Some(pstr(telemetry_file));
+                out.save_dir = Some(pstr(save_dir));
+                out.slot = *slot;
+            }
+            CollectorConfig::Wwhd { live, save, slot, qr } => {
+                out.live = Some(pstr(live));
+                out.save = Some(pstr(save));
+                out.slot = *slot;
+                if !qr {
+                    out.qr = Some(false);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -485,5 +630,56 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn config_save_and_reload_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/config.toml");
+        let mut c = Config {
+            port: Some(8791),
+            bind: Some("0.0.0.0".parse().unwrap()),
+            packs_dir: Some(PathBuf::from("/tmp/packs")),
+            state_dir: Some(PathBuf::from("/tmp/state")),
+            update: UpdateConfig { enabled: false, repo: "someone/fork".into(), github_token: Some("tok_test".into()) },
+            games: vec![
+                GameConfig { pack: "oot-longshot".into(), pack_path: None, collector: CollectorConfig::Longshot { socket: Some("/games/Longshot/game".into()) } },
+                GameConfig {
+                    pack: "stellar-blade".into(),
+                    pack_path: None,
+                    collector: CollectorConfig::StellarBlade { telemetry_file: "/t/sb.json".into(), save_dir: "/s/sb".into(), slot: Some(2) },
+                },
+                GameConfig {
+                    pack: "wwhd".into(),
+                    pack_path: None,
+                    collector: CollectorConfig::Wwhd { live: "/w/live.bin".into(), save: "/w/cking.sav".into(), slot: Some(1), qr: false },
+                },
+                GameConfig {
+                    pack: "hollow-knight".into(),
+                    pack_path: None,
+                    collector: CollectorConfig::TeamCherry { game: "hollow-knight", telemetry_file: "/t/hk.json".into(), save_dir: "/s/hk".into(), slot: Some(4) },
+                },
+                GameConfig {
+                    pack: "silksong".into(),
+                    pack_path: None,
+                    collector: CollectorConfig::TeamCherry { game: "silksong", telemetry_file: "/t/ss.json".into(), save_dir: "/s/ss".into(), slot: None },
+                },
+                GameConfig { pack: "custom".into(), pack_path: Some("/p/custom".into()), collector: CollectorConfig::TelemetryFile { telemetry_file: "/t/c.json".into() } },
+                GameConfig { pack: "demo".into(), pack_path: None, collector: CollectorConfig::Mock },
+                GameConfig { pack: "maponly".into(), pack_path: None, collector: CollectorConfig::None },
+            ],
+        };
+        c.upsert_game(GameConfig { pack: "demo".into(), pack_path: None, collector: CollectorConfig::Mock });
+        assert_eq!(c.games.len(), 8);
+        c.save(&path).unwrap();
+        let reloaded = Config::load(&path).unwrap();
+        assert_eq!(reloaded, c);
+
+        assert!(c.remove_game("maponly"));
+        assert!(!c.remove_game("missing"));
+        c.save(&path).unwrap();
+        assert!(path.with_extension("toml.bak").is_file());
+        let reloaded2 = Config::load(&path).unwrap();
+        assert_eq!(reloaded2.games.len(), 7);
     }
 }

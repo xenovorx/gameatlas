@@ -3,6 +3,7 @@
 
 use crate::address::{PublicUrl, QrCache};
 use crate::config::{CollectorConfig, GameConfig, valid_id};
+use crate::setup::{SetupBuildRequest, SetupManager, SetupRemoveRequest};
 use crate::updater::{UpdateStatus, Updater};
 use crate::{AppState, NowPlaying, router, spawn_slot_follower};
 use anyhow::{Context, Result};
@@ -48,13 +49,15 @@ struct Inner {
     live_for_ms: u64,
     now_playing: Arc<watch::Sender<Option<NowPlaying>>>,
     updater: Updater,
+    setup: SetupManager,
 }
 
 impl Games {
     /// Set up one hub per game (its pack from `packs`, or from the game's `pack_path`), start every collector,
     /// the slot followers and the now-playing tracker.
     pub fn start(configs: &[GameConfig], packs: Vec<Pack>, store: Option<WaypointStore>, url: impl Into<PublicUrl>) -> Result<Self> {
-        Self::start_with_updater(configs, packs, store, url.into(), LIVE_FOR_MS, Updater::disabled())
+        let tmp = std::env::temp_dir().join("gameatlas-test-setup");
+        Self::start_with_setup(configs, packs, store, url.into(), LIVE_FOR_MS, Updater::disabled(), SetupManager::disabled(tmp.clone(), tmp))
     }
 
     pub fn start_hub(
@@ -64,7 +67,8 @@ impl Games {
         url: impl Into<PublicUrl>,
         updater: Updater,
     ) -> Result<Self> {
-        Self::start_with_updater(configs, packs, store, url.into(), LIVE_FOR_MS, updater)
+        let tmp = std::env::temp_dir().join("gameatlas-test-setup");
+        Self::start_with_setup(configs, packs, store, url.into(), LIVE_FOR_MS, updater, SetupManager::disabled(tmp.clone(), tmp))
     }
 
     /// [`Games::start`] with another live window (tests).
@@ -75,16 +79,18 @@ impl Games {
         url: PublicUrl,
         live_for_ms: u64,
     ) -> Result<Self> {
-        Self::start_with_updater(configs, packs, store, url, live_for_ms, Updater::disabled())
+        let tmp = std::env::temp_dir().join("gameatlas-test-setup");
+        Self::start_with_setup(configs, packs, store, url, live_for_ms, Updater::disabled(), SetupManager::disabled(tmp.clone(), tmp))
     }
 
-    pub fn start_with_updater(
+    pub fn start_with_setup(
         configs: &[GameConfig],
         mut packs: Vec<Pack>,
         store: Option<WaypointStore>,
         url: PublicUrl,
         live_for_ms: u64,
         updater: Updater,
+        setup: SetupManager,
     ) -> Result<Self> {
         // Each id becomes a route (`/g/<id>/`): one that can't (a pack folder named oddly) is left out, not a crash.
         let configs: Vec<&GameConfig> = configs
@@ -135,7 +141,7 @@ impl Games {
             tracing::info!("game {} ({name}): collector {}", c.pack, c.collector.name());
             games.push(Game { id: c.pack.clone(), name, collector: c.collector.name(), state });
         }
-        let me = Self { inner: Arc::new(Inner { games, url, qr: QrCache::default(), live_for_ms, now_playing, updater }) };
+        let me = Self { inner: Arc::new(Inner { games, url, qr: QrCache::default(), live_for_ms, now_playing, updater, setup }) };
         spawn_now_playing(me.clone());
         Ok(me)
     }
@@ -314,7 +320,12 @@ fn spawn_wwhd_qr(id: String, url: PublicUrl, mod_data: std::path::PathBuf) {
 pub fn hub_router(games: Games) -> Router {
     let mut r = Router::new()
         .route("/", get(games_page))
+        .route("/setup", get(setup_page))
         .route("/api/games", get(list_games))
+        .route("/api/setup", get(get_setup))
+        .route("/api/setup/build", post(post_setup_build))
+        .route("/api/setup/remove", post(post_setup_remove))
+        .route("/api/setup/restart", post(post_setup_restart))
         .route("/api/update", get(get_update))
         .route("/api/update/check", post(post_update_check))
         .route("/api/update/apply", post(post_update_apply))
@@ -331,6 +342,10 @@ pub fn hub_router(games: Games) -> Router {
 
 async fn games_page() -> Response {
     crate::web_file("games.html")
+}
+
+async fn setup_page() -> Response {
+    crate::web_file("setup.html")
 }
 
 async fn qr(State(games): State<Games>) -> Response {
@@ -383,6 +398,69 @@ async fn list_games(State(games): State<Games>) -> impl IntoResponse {
     list.sort_by_key(|(i, g)| (playing.as_deref() != Some(g.id), std::cmp::Reverse(g.last_live_ms), *i));
     let list: Vec<GameInfo> = list.into_iter().map(|(_, g)| g).collect();
     Json(serde_json::json!({ "url": games.url(), "now_ms": now, "now_playing": playing, "games": list }))
+}
+
+async fn get_setup(State(games): State<Games>) -> impl IntoResponse {
+    let ov = games.inner.setup.overview().await;
+    let np = games.now_playing();
+    Json(serde_json::json!({
+        "config_path": ov.config_path,
+        "packs_dir": ov.packs_dir,
+        "games": ov.games,
+        "job": ov.job,
+        "playing": np.is_some(),
+        "playing_name": np.map(|n| n.name),
+    }))
+}
+
+async fn post_setup_build(
+    headers: HeaderMap,
+    State(games): State<Games>,
+    Json(req): Json<SetupBuildRequest>,
+) -> Response {
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    }
+    match games.inner.setup.start_build(req).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(job)).into_response(),
+        Err((true, msg)) => (StatusCode::CONFLICT, msg).into_response(),
+        Err((false, msg)) => (StatusCode::UNPROCESSABLE_ENTITY, msg).into_response(),
+    }
+}
+
+async fn post_setup_remove(
+    headers: HeaderMap,
+    State(games): State<Games>,
+    Json(req): Json<SetupRemoveRequest>,
+) -> Response {
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    }
+    match games.inner.setup.remove_game(&req.game).await {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => (StatusCode::CONFLICT, format!("{e:#}")).into_response(),
+    }
+}
+
+async fn post_setup_restart(
+    headers: HeaderMap,
+    Query(opts): Query<ApplyOpts>,
+    State(games): State<Games>,
+) -> Response {
+    if !same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    }
+    if !opts.force
+        && let Some(np) = games.now_playing()
+    {
+        return (StatusCode::CONFLICT, format!("{} is currently playing — finish playing before restarting.", np.name)).into_response();
+    }
+    let up = games.inner.updater.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        up.trigger_restart();
+    });
+    Json(serde_json::json!({ "ok": true, "restarting": true })).into_response()
 }
 
 #[derive(Serialize)]
@@ -797,6 +875,56 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(2), srv).await.unwrap().unwrap();
         assert!(res.is_ok());
         assert!(updater.should_restart());
+    }
+
+    #[tokio::test]
+    async fn setup_routes_serve_overview_and_enforce_same_origin() {
+        let packs = two_packs();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        Config::parse(
+            r#"
+            [update]
+            github_token = "ghp_super_secret"
+            "#,
+        )
+        .unwrap()
+        .save(&cfg_path)
+        .unwrap();
+        let setup = SetupManager::new(cfg_path, packs.path().to_path_buf(), dir.path().to_path_buf());
+        let games = Games::start_with_setup(
+            &[],
+            discover_packs(packs.path()).unwrap(),
+            None,
+            "http://192.0.2.7:8791/".into(),
+            LIVE_FOR_MS,
+            Updater::disabled(),
+            setup,
+        )
+        .unwrap();
+        let app = hub_router(games);
+
+        let (s, _, body) = get(&app, "/setup").await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&body).contains("setup.js"));
+
+        let ov = get_json(&app, "/api/setup").await;
+        assert_eq!(ov["games"].as_array().unwrap().len(), 5);
+        assert!(!ov.to_string().contains("ghp_super_secret"), "token leaked in /api/setup");
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/api/setup/build")
+                    .header(header::HOST, "192.0.2.7:8791")
+                    .header(header::ORIGIN, "http://evil.example")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"game":"oot-longshot"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
     }
 }
 
